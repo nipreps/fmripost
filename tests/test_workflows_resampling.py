@@ -1,5 +1,6 @@
 """Tests for fmripost.workflows.resampling (workflow construction)."""
 
+import re
 from pathlib import Path
 
 import pytest
@@ -205,9 +206,15 @@ def test_resample_wf_rejects_collected_space(files):
         _build(files, plan=_plan(files, action='collect'))
 
 
+#: TemplateFlow has spelled resolutions both res-01 and res-1
+_RES = re.compile(r'res-0+(?=[1-9])')
+
+
 def test_get_target_grid_template(files):
     target = get_target_grid(_plan(files), _run_inputs(files))
-    assert Path(target.fixed_image).name == 'tpl-MNI152NLin6Asym_res-02_T1w.nii.gz'
+    assert (
+        _RES.sub('res-', Path(target.fixed_image).name) == 'tpl-MNI152NLin6Asym_res-2_T1w.nii.gz'
+    )
     assert Path(target.fixed_image).exists()
     assert not target.keep_native
     assert target.fov_mask is None
@@ -216,8 +223,12 @@ def test_get_target_grid_template(files):
 @pytest.mark.parametrize('spec', [{}, {'res': 'native'}])
 def test_get_target_grid_native_template(files, spec):
     target = get_target_grid(_plan(files, spec=spec), _run_inputs(files))
-    assert Path(target.fixed_image).name == 'tpl-MNI152NLin6Asym_res-01_T1w.nii.gz'
-    assert Path(target.fov_mask).name == 'tpl-MNI152NLin6Asym_res-01_desc-brain_mask.nii.gz'
+    assert (
+        _RES.sub('res-', Path(target.fixed_image).name) == 'tpl-MNI152NLin6Asym_res-1_T1w.nii.gz'
+    )
+    assert _RES.sub('res-', Path(target.fov_mask).name) == (
+        'tpl-MNI152NLin6Asym_res-1_desc-brain_mask.nii.gz'
+    )
     assert target.keep_native
 
 
