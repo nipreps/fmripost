@@ -1,0 +1,143 @@
+"""Tests for fmripost.workflows.runs."""
+
+import json
+import logging
+from types import SimpleNamespace
+
+import pytest
+
+from fmripost.workflows.runs import (
+    bold_filters,
+    clean_datasinks,
+    fmriprep_dirs,
+    log_run_inputs,
+    warn_or_raise,
+)
+
+
+def test_warn_or_raise_warns(caplog):
+    with caplog.at_level(logging.WARNING, logger='nipype.workflow'):
+        warn_or_raise('Something is off')
+
+    assert 'Something is off' in caplog.text
+
+
+def test_warn_or_raise_raises():
+    with pytest.raises(RuntimeError, match='Something is off.*--error-on-warnings'):
+        warn_or_raise('Something is off', error=True)
+
+
+def test_bold_filters(caplog):
+    bids_filters = {'task': 'rest', 'run': 1}
+    with caplog.at_level(logging.WARNING, logger='nipype.workflow'):
+        filters = bold_filters('01', bids_filters=bids_filters, task_id='nback')
+
+    assert filters == {'task': 'nback', 'run': 1, 'subject': '01'}
+    assert '--task-id' in caplog.text
+    # The filters passed in are not modified
+    assert bids_filters == {'task': 'rest', 'run': 1}
+
+
+def test_bold_filters_defaults():
+    assert bold_filters('01') == {'subject': '01'}
+
+
+def test_fmriprep_dirs(tmp_path):
+    assert fmriprep_dirs(bids_dir=tmp_path) == [tmp_path]
+    assert fmriprep_dirs(
+        bids_dir=tmp_path,
+        derivatives={'a': '/data/a', 'b': '/data/b'},
+    ) == [tmp_path.__class__('/data/a'), tmp_path.__class__('/data/b')]
+
+
+def test_log_run_inputs(tmp_path):
+    run_inputs = SimpleNamespace(
+        bold_file='/data/sub-01/func/sub-01_task-rest_bold.nii.gz',
+        entities={'subject': '01', 'task': 'rest'},
+        as_dict=lambda: {'hmc': 'hmc.txt'},
+    )
+    log_run_inputs(run_inputs, output_dir=tmp_path, run_uuid='20260101-000000_abc')
+
+    out_file = tmp_path / 'sub-01/log/20260101-000000_abc/run_inputs_task_rest_wf.json'
+    assert json.loads(out_file.read_text()) == {'hmc': 'hmc.txt'}
+
+
+def test_clean_datasinks(tmp_path):
+
+    from nipype.interfaces.utility import IdentityInterface
+    from nipype.pipeline import engine as pe
+    from niworkflows.interfaces.bids import DerivativesDataSink
+
+    workflow = pe.Workflow(name='wf')
+    workflow.add_nodes(
+        [
+            pe.Node(DerivativesDataSink(), name='ds_bold'),
+            pe.Node(DerivativesDataSink(), name='ds_report_summary'),
+            pe.Node(IdentityInterface(fields=['a']), name='other'),
+        ]
+    )
+    clean_datasinks(workflow, 'sub-01_bold.nii.gz', output_dir=tmp_path)
+
+    for name in ('ds_bold', 'ds_report_summary'):
+        node = workflow.get_node(name)
+        assert node.inputs.base_directory == str(tmp_path)
+        assert node.interface.out_path_base == ''
+
+    assert workflow.get_node('ds_bold').inputs.source_file == ['sub-01_bold.nii.gz']
+    assert workflow.get_node('ds_report_summary').inputs.datatype == 'figures'
+
+
+def test_collect_bold_files_derivatives_only(tmp_path, monkeypatch):
+    """Derivatives-only mode collects runs in the processing space, with the filters."""
+    from fmripost.utils import collect
+    from fmripost.workflows.runs import collect_bold_files
+
+    calls = []
+
+    def _collect_runs(subject, **kwargs):
+        calls.append((subject, kwargs))
+        return ['bold.nii.gz']
+
+    monkeypatch.setattr(collect, 'collect_runs', _collect_runs)
+    found = collect_bold_files(
+        '01',
+        bids_dir=tmp_path,
+        processing_space=('MNI152NLin6Asym', {'res': '2'}),
+        task_id='rest',
+    )
+    assert found == ['bold.nii.gz']
+    assert calls == [
+        (
+            '01',
+            {
+                'fmriprep_dir': tmp_path,
+                'processing_space': ('MNI152NLin6Asym', {'res': '2'}),
+                'filters': {'subject': '01', 'task': 'rest'},
+            },
+        )
+    ]
+
+
+def test_collect_bold_files_raw(tmp_path):
+    """Raw+derivatives mode lists raw BOLD series from the layout, one per run."""
+    from fmripost.workflows.runs import collect_bold_files
+
+    class _Layout:
+        def get(self, **query):
+            self.query = query
+            return [
+                'sub-01_task-rest_echo-1_bold.nii.gz',
+                'sub-01_task-rest_echo-2_bold.nii.gz',
+            ]
+
+    layout = _Layout()
+    found = collect_bold_files(
+        '01',
+        bids_dir=tmp_path,
+        processing_space=('func', {}),
+        layout=layout,
+        derivatives={'fmriprep': str(tmp_path)},
+    )
+    assert found == ['sub-01_task-rest_echo-1_bold.nii.gz']
+    assert layout.query['subject'] == '01'
+    assert layout.query['suffix'] == 'bold'

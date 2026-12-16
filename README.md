@@ -1,0 +1,66 @@
+# fMRIPost
+
+Shared code for the fMRIPost tools, which postprocess
+[fMRIPrep](https://github.com/nipreps/fmriprep) derivatives:
+[fMRIPost-AROMA](https://github.com/nipreps/fmripost-aroma),
+[fMRIPost-phase](https://github.com/nipreps/fmripost-phase),
+[fMRIPost-rapidtide](https://github.com/nipreps/fmripost-rapidtide),
+[fMRIPost-tedana](https://github.com/nipreps/fmripost-tedana),
+and the [fMRIPost-template](https://github.com/nipreps/fmripost-template) they are built from.
+
+This is a library, not a BIDS App. It holds the code that is the same in every tool
+(see [nipreps/fmripost-template#59](https://github.com/nipreps/fmripost-template/issues/59)):
+
+| Module | What it does |
+|---|---|
+| `fmripost.utils.collect` | Collect a run's fMRIPrep derivatives (BOLD, references, transforms, anatomicals, fieldmaps) with [nipost](https://github.com/nipreps/nipost) |
+| `fmripost.utils.planning` | Per-run plans: which output spaces to collect or generate, slice timing, dummy scans, Jacobian modulation |
+| `fmripost.utils.fmriprep_records` | Read what fMRIPrep recorded about a run (`fmriprep.toml`, sidecars, confounds) |
+| `fmripost.interfaces.nipost` | Resample a BOLD series in one step (head motion, susceptibility distortion, normalization) with nipost |
+| `fmripost.workflows.resampling` | Generate BOLD series that fMRIPrep did not write, from the raw data |
+| `fmripost.workflows.runs` | Find the runs to postprocess, and obtain their BOLD series in every planned space |
+| `fmripost.interfaces.confounds` | `FilterDropped`, for CompCor-style metadata |
+| `fmripost.utils.bids` | `check_pipeline_version` |
+| `fmripost.utils.misc` | `check_deps`, `estimate_bold_mem_usage` |
+| `fmripost._warnings` | Route Python warnings to the `py.warnings` logger, on import |
+
+## Settings come from the caller
+
+The library has no configuration of its own. What differs between tools, or comes from
+a tool's command line, is passed in as arguments:
+
+- the space each tool runs in (`processing_space`, e.g. `('MNI152NLin6Asym', {'res': '2'})`)
+  and the references it always needs (`required_references`);
+- `--force`, `--ignore`, `--slice-time-ref`, `--error-on-warnings`, the BIDS filters,
+  the output directory and the run UUID.
+
+Messages go to NiPype's `nipype.workflow` logger.
+
+## Dependency on fMRIPrep
+
+`fmripost` still depends on fMRIPrep, for two names that have not moved upstream yet:
+
+- `TShift`, used for slice-timing correction ([nipreps/fmriprep#3758](https://github.com/nipreps/fmriprep/issues/3758));
+- `map_fieldmap_estimation`, used to find the fieldmap estimator fMRIPrep applied
+  ([nipreps/sdcflows#582](https://github.com/nipreps/sdcflows/issues/582)).
+
+Both are imported lazily, but importing either loads fMRIPrep's configuration, which
+replaces `warnings.warn` for the rest of the process (`fmriprep._warnings`).
+See [nipreps/fmripost-template#58](https://github.com/nipreps/fmripost-template/issues/58).
+
+## Development
+
+```bash
+pip install -e . --group test
+pytest
+```
+
+or, with [tox](https://tox.wiki) and [tox-uv](https://github.com/tox-dev/tox-uv):
+
+```bash
+tox -e dev
+```
+
+## License
+
+Apache License 2.0. See [LICENSE](LICENSE).

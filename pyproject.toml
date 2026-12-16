@@ -1,0 +1,160 @@
+[build-system]
+requires = ["hatchling", "hatch-vcs"]
+build-backend = "hatchling.build"
+
+[project]
+name = "fmripost"
+description = "Shared code for the fMRIPost tools that postprocess fMRIPrep derivatives"
+readme = "README.md"
+requires-python = ">=3.13"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+authors = [{name = "The NiPreps Developers", email = "nipreps@gmail.com"}]
+classifiers = [
+  "Development Status :: 2 - Pre-Alpha",
+  "Intended Audience :: Science/Research",
+  "Programming Language :: Python",
+  "Programming Language :: Python :: 3.13",
+  "Programming Language :: Python :: 3.14",
+  "Topic :: Scientific/Engineering :: Image Recognition",
+]
+dynamic = ["version"]
+dependencies = [
+  "acres",
+  # TShift and map_fieldmap_estimation, until they move upstream:
+  # nipreps/fmriprep#3758 and nipreps/sdcflows#582
+  "fmriprep >= 26.0.0",
+  "msgspec >= 0.19",
+  "nibabel >= 5.3",
+  "nipost[bids] >= 0.4",
+  "nipype >= 1.12.0",
+  "nitransforms >= 25.0.1",
+  "niworkflows >= 1.17.0",
+  "numpy >= 2.2",
+  "packaging >= 24.2",
+  "pandas >= 2.3",
+  "pybids >= 0.21",
+  "pyyaml >= 6.0.2",
+  "sdcflows >= 2.18.0",
+  "smriprep >= 0.21.0",
+]
+
+[project.urls]
+Issues = "https://github.com/nipreps/fmripost/issues"
+Source = "https://github.com/nipreps/fmripost"
+
+[dependency-groups]
+test = [
+  "coverage[toml] >= 7.6",
+  "pytest >= 8",
+  "pytest-cov >= 6",
+  "toml >= 0.10",
+]
+
+[tool.hatch.version]
+source = "vcs"
+
+[tool.hatch.build.hooks.vcs]
+version-file = "src/fmripost/_version.py"
+
+[tool.hatch.build.targets.sdist]
+exclude = [
+  ".git_archival.txt",  # No longer needed in sdist
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/fmripost"]
+exclude = ["src/fmripost/conftest.py"]
+
+[tool.ruff]
+line-length = 99
+extend-exclude = ["src/fmripost/_version.py"]
+
+[tool.ruff.format]
+quote-style = "single"
+
+[tool.ruff.lint]
+select = [
+  "F",
+  "E",
+  "W",
+  "I",
+  "UP",
+  "YTT",
+  "S",
+  "BLE",
+  "B",
+  "A",
+  "C4",
+  "DTZ",
+  "T10",
+  "EXE",
+  "FA",
+  "ISC",
+  "ICN",
+  "PT",
+  "Q",
+]
+ignore = [
+  "S311",  # We are not using random for cryptographic purposes
+  "ISC001",
+  "S603",
+  "PT023",
+  "S113",
+  "S202",
+  "S602",
+]
+
+[tool.ruff.lint.flake8-quotes]
+inline-quotes = "single"
+
+[tool.ruff.lint.extend-per-file-ignores]
+"*/test_*.py" = ["S101"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["fmripost"]
+
+[tool.codespell]
+ignore-words-list = "als,querys"
+
+[tool.pytest.ini_options]
+minversion = "8"
+addopts = [
+  "-ra",
+  "--strict-config",
+  "--strict-markers",
+  "--doctest-modules",
+  "--cov",
+  "--cov-report", "term-missing",
+  "--cov-report", "xml:cov.xml",
+]
+testpaths = ["src", "tests"]
+log_level = "INFO"
+xfail_strict = true
+doctest_optionflags = "ALLOW_UNICODE NORMALIZE_WHITESPACE ELLIPSIS"
+
+[tool.coverage.run]
+branch = true
+source = ["fmripost", "tests"]
+omit = ["*/fmripost/_version.py"]
+
+[tool.tox]
+requires = ["tox>=4.42", "tox-uv>=1.37.10"]
+env_list = ["dev", "min"]
+
+[tool.tox.env_run_base]
+description = "Pytest with coverage"
+runner = "uv-venv-runner"
+dependency_groups = ["test"]
+pass_env = [
+  "PY_COLORS", "FORCE_COLOR", "NO_COLOR", "CLICOLOR", "CLICOLOR_FORCE",
+  "LOGNAME", "USER", "LNAME", "USERNAME", "TEMPLATEFLOW_HOME",
+]
+commands = [["pytest", { replace = "posargs", extend = true }]]
+
+[tool.tox.env.dev]
+base_python = ["py314"]
+
+[tool.tox.env.min]
+base_python = ["py313"]  # oldest supported minor
+uv_resolution = "lowest-direct"
