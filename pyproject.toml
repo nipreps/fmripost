@@ -39,10 +39,16 @@ dependencies = [
 ]
 
 [project.urls]
+Documentation = "https://fmripost.readthedocs.io"
 Issues = "https://github.com/nipreps/fmripost/issues"
 Source = "https://github.com/nipreps/fmripost"
 
 [dependency-groups]
+doc = [
+  "myst-parser >= 4",
+  "sphinx >= 8",
+  "sphinx-rtd-theme >= 3",
+]
 test = [
   "coverage[toml] >= 7.6",
   "pytest >= 8",
@@ -109,6 +115,7 @@ inline-quotes = "single"
 
 [tool.ruff.lint.extend-per-file-ignores]
 "*/test_*.py" = ["S101"]
+"docs/conf.py" = ["A001"]  # Sphinx needs the name copyright
 
 [tool.ruff.lint.isort]
 known-first-party = ["fmripost"]
@@ -157,3 +164,9 @@ base_python = ["py314"]
 [tool.tox.env.min]
 base_python = ["py313"]  # oldest supported minor
 uv_resolution = "lowest-direct"
+
+[tool.tox.env.docs]
+description = "Build the documentation, failing on warnings"
+base_python = ["py314"]
+dependency_groups = ["doc"]
+commands = [["sphinx-build", "-W", "--keep-going", "-b", "html", "docs", "docs/_build/html"]]
