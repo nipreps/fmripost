@@ -239,7 +239,8 @@ def resolve_generation(
     Parameters
     ----------
     layout
-        The raw BIDS dataset's layout, to find the fieldmap estimator of the run.
+        Not used since fmripost 0.2: the fieldmap's estimation method is inferred from
+        its derivatives. Accepted so that existing callers keep working.
     force, ignore
         The tool's ``--force`` and ``--ignore`` selections.
     slice_time_ref
@@ -289,13 +290,7 @@ def resolve_generation(
 
     jacobian = resolve_jacobian(
         run_inputs.fmap_id,
-        estimator_methods=partial(
-            estimator_methods,
-            run_inputs=run_inputs,
-            bold_file=bold_file,
-            configs=configs,
-            layout=layout,
-        ),
+        estimator_methods=partial(estimator_methods, run_inputs=run_inputs),
         fmriprep_configs=configs,
         override=override_from('fmap-jacobian', force=force, ignore=ignore),
     )
@@ -407,9 +402,26 @@ def absorb_desc(workflow, child):
     child.__desc__ = ''
 
 
-def estimator_methods(*, run_inputs, bold_file, configs, layout):
-    """Find the method of the fieldmap estimator fMRIPrep applied to a run."""
-    from fmripost.utils import fmriprep_records as records
+def estimator_methods(*, run_inputs, bold_file=None, configs=None, layout=None):
+    """Infer the estimation method of the fieldmap fMRIPrep applied to a run.
+
+    Reads the ``RawSources`` of the run's fieldmap derivatives and classifies them with
+    :func:`~fmripost.utils.planning.fieldmap_method`.
+
+    Parameters
+    ----------
+    run_inputs
+        The run's collected derivatives.
+    bold_file, configs, layout
+        Not used since fmripost 0.2. Accepted so that existing callers keep working.
+
+    Returns
+    -------
+    methods
+        ``{fmap_id: method}``, or an empty dictionary if the derivatives list no
+        ``RawSources``.
+    """
+    from fmripost.utils.planning import fieldmap_method
 
     images = []
     for value in run_inputs.fieldmap.values():
@@ -422,15 +434,10 @@ def estimator_methods(*, run_inputs, bold_file, configs, layout):
         if sidecar.exists():
             raw_sources.update(json.loads(sidecar.read_text()).get('RawSources', []))
 
-    return records.fieldmap_estimator_methods(
-        layout,
-        bold_file,
-        run_inputs.entities['subject'],
-        run_inputs.entities.get('session'),
-        configs,
-        fmap_id=run_inputs.fmap_id,
-        raw_sources=raw_sources,
-    )
+    if not raw_sources:
+        return {}
+
+    return {run_inputs.fmap_id: fieldmap_method(sorted(raw_sources))}
 
 
 def log_run_inputs(run_inputs, *, output_dir: Path, run_uuid: str):

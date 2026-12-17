@@ -943,7 +943,7 @@ def test_jacobian_without_configs(fmap_id, expected):
 
 @pytest.mark.parametrize('methods', [METHODS, {}, None])
 def test_jacobian_estimator_mismatch(methods):
-    with pytest.raises(ValueError, match='does not match any estimator'):
+    with pytest.raises(ValueError, match='estimation method of fieldmap unknown is unknown'):
         resolve_jacobian('unknown', estimator_methods=methods, fmriprep_configs={'a': _toml()})
 
 
@@ -952,6 +952,86 @@ def test_jacobian_configs_disagree(key):
     configs = {'a': _toml(**{key: ['fmap-jacobian']}), 'b': _toml()}
     with pytest.raises(ValueError, match=f'disagree on workflow.{key}'):
         resolve_jacobian('pepolar', estimator_methods=METHODS, fmriprep_configs=configs)
+
+
+@pytest.mark.parametrize(
+    ('raw_sources', 'expected'),
+    [
+        (['sub-01/fmap/sub-01_dir-AP_epi.nii.gz', 'sub-01/fmap/sub-01_dir-PA_epi.nii'], 'PEPOLAR'),
+        # PEPOLAR from BOLD series and their single-band references
+        (
+            [
+                'bids:raw:sub-01/func/sub-01_task-rest_dir-AP_sbref.nii.gz',
+                'bids:raw:sub-01/func/sub-01_task-rest_dir-PA_bold.nii.gz',
+            ],
+            'PEPOLAR',
+        ),
+        (
+            ['sub-01/dwi/sub-01_dir-AP_dwi.nii.gz', 'sub-01/dwi/sub-01_dir-PA_dwi.nii.gz'],
+            'PEPOLAR',
+        ),
+        # SyN: sdcflows leaves the anatomical source out of RawSources
+        (['bids::sub-01/func/sub-01_task-rest_bold.nii.gz'], 'ANAT'),
+        (['sub-01/fmap/sub-01_fieldmap.nii.gz', 'sub-01/fmap/sub-01_magnitude.nii.gz'], 'MAPPED'),
+        (
+            [
+                'sub-01/fmap/sub-01_phase1.nii.gz',
+                'sub-01/fmap/sub-01_phase2.nii.gz',
+                'sub-01/fmap/sub-01_magnitude1.nii.gz',
+                'sub-01/fmap/sub-01_magnitude2.nii.gz',
+            ],
+            'PHASEDIFF',
+        ),
+        (
+            [
+                'sub-01/func/sub-01_task-rest_echo-1_part-mag_bold.nii.gz',
+                'sub-01/func/sub-01_task-rest_echo-1_part-phase_bold.nii.gz',
+                'sub-01/func/sub-01_task-rest_echo-2_part-mag_bold.nii.gz',
+                'sub-01/func/sub-01_task-rest_echo-2_part-phase_bold.nii.gz',
+            ],
+            'MEDIC',
+        ),
+        # Magnitude-only multi-echo sources are not MEDIC
+        (
+            [
+                'sub-01/fmap/sub-01_dir-AP_part-mag_epi.nii.gz',
+                'sub-01/fmap/sub-01_dir-PA_part-mag_epi.nii.gz',
+            ],
+            'PEPOLAR',
+        ),
+    ],
+)
+def test_fieldmap_method(raw_sources, expected):
+    assert planning.fieldmap_method(raw_sources) == expected
+
+
+def test_fieldmap_method_matches_sdcflows():
+    """The inferred methods are sdcflows' EstimatorType names."""
+    methods = {
+        planning.fieldmap_method(sources)
+        for sources in (
+            ['a_dir-AP_epi.nii.gz', 'a_dir-PA_epi.nii.gz'],
+            ['a_bold.nii.gz'],
+            ['a_fieldmap.nii.gz'],
+            ['a_phasediff.nii.gz'],
+            ['a_echo-1_part-mag_bold.nii.gz', 'a_echo-1_part-phase_bold.nii.gz'],
+        )
+    }
+    assert methods <= set(EstimatorType.__members__)
+
+
+@pytest.mark.parametrize(
+    ('raw_sources', 'match'),
+    [
+        ([], 'lists no RawSources'),
+        (['sub-01/fmap/sub-01_epi.json'], 'Cannot read the suffix'),
+        (['a_fieldmap.nii.gz', 'a_phasediff.nii.gz'], 'Incompatible fieldmap sources'),
+        (['a_magnitude1.nii.gz'], 'No estimation method fits'),
+    ],
+)
+def test_fieldmap_method_errors(raw_sources, match):
+    with pytest.raises(ValueError, match=match):
+        planning.fieldmap_method(raw_sources)
 
 
 def test_jacobian_unknown_override():

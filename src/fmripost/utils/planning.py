@@ -10,6 +10,7 @@ metadata, and does no I/O. Finding and loading the inputs is the caller's job.
 .. autofunction:: resolve_stc
 .. autofunction:: resolve_dummy_scans
 .. autofunction:: resolve_jacobian
+.. autofunction:: fieldmap_method
 .. autofunction:: agreed_setting
 .. autofunction:: missing_for_motion
 .. autofunction:: is_native_resolution
@@ -1111,6 +1112,105 @@ class JacobianDecision:
     source: str
 
 
+#: sdcflows' estimation method of each fieldmap-sequence suffix
+_FMAP_METHODS = {
+    'fieldmap': 'MAPPED',
+    'phasediff': 'PHASEDIFF',
+    'phase1': 'PHASEDIFF',
+    'phase2': 'PHASEDIFF',
+}
+#: Suffixes of the EPI-type images sdcflows estimates PEPOLAR and SyN fieldmaps from
+_EPI_SUFFIXES = frozenset({'bold', 'dwi', 'epi', 'sbref', 'asl', 'm0scan'})
+_SUFFIX = re.compile(r'_([a-zA-Z0-9]+)\.nii(?:\.gz)?$')
+_PART = re.compile(r'(?:^|_)part-([a-zA-Z0-9]+)_')
+
+
+def fieldmap_method(raw_sources: Iterable[str]) -> str:
+    """Infer the sdcflows estimation method of a fieldmap from its ``RawSources``.
+
+    fMRIPrep's fieldmap derivatives do not record how they were estimated, but their
+    ``RawSources`` list the raw images the estimator used, without its anatomical images.
+    This follows the order in which sdcflows' ``FieldmapEstimation`` classifies its
+    sources:
+
+    1. ``MEDIC``: only ``bold``, ``epi`` or ``sbref`` images, with both ``part-mag`` and
+       ``part-phase`` images.
+    2. ``MAPPED`` (a ``fieldmap`` image) or ``PHASEDIFF`` (``phasediff``, ``phase1`` or
+       ``phase2`` images).
+    3. ``PEPOLAR``: two or more EPI-type images (``bold``, ``dwi``, ``epi``, ``sbref``,
+       ``asl`` or ``m0scan``).
+    4. ``ANAT`` (SyN): a single EPI-type image. sdcflows builds every SyN estimator from
+       one anatomical image and one EPI target, and leaves the anatomical image out of
+       ``RawSources``.
+
+    Parameters
+    ----------
+    raw_sources
+        The fieldmap's ``RawSources``: paths or BIDS URIs of the raw images.
+
+    Returns
+    -------
+    method
+        The name of an sdcflows ``EstimatorType`` member.
+
+    Raises
+    ------
+    ValueError
+        If the sources fit none of the methods.
+
+    Examples
+    --------
+    >>> fieldmap_method(['sub-01/fmap/sub-01_dir-AP_epi.nii.gz',
+    ...                  'sub-01/fmap/sub-01_dir-PA_epi.nii.gz'])
+    'PEPOLAR'
+    >>> fieldmap_method(['bids::sub-01/func/sub-01_task-rest_sbref.nii.gz'])
+    'ANAT'
+    >>> fieldmap_method(['sub-01/fmap/sub-01_phasediff.nii.gz',
+    ...                  'sub-01/fmap/sub-01_magnitude1.nii.gz'])
+    'PHASEDIFF'
+    >>> fieldmap_method(['sub-01/fmap/sub-01_fieldmap.nii.gz',
+    ...                  'sub-01/fmap/sub-01_magnitude.nii.gz'])
+    'MAPPED'
+    >>> fieldmap_method(['sub-01_task-rest_echo-1_part-mag_bold.nii.gz',
+    ...                  'sub-01_task-rest_echo-1_part-phase_bold.nii.gz',
+    ...                  'sub-01_task-rest_echo-2_part-mag_bold.nii.gz',
+    ...                  'sub-01_task-rest_echo-2_part-phase_bold.nii.gz'])
+    'MEDIC'
+
+    """
+    names = [PurePosixPath(str(source).rpartition('::')[-1]).name for source in raw_sources]
+    if not names:
+        raise ValueError('The fieldmap lists no RawSources.')
+
+    suffixes = []
+    for name in names:
+        match = _SUFFIX.search(name)
+        if match is None:
+            raise ValueError(f'Cannot read the suffix of fieldmap source {name}.')
+
+        suffixes.append(match.group(1))
+
+    parts = {match.group(1) for name in names if (match := _PART.search(name))}
+    if set(suffixes) <= {'bold', 'epi', 'sbref'} and {'mag', 'phase'} <= parts:
+        return 'MEDIC'
+
+    fmap_methods = {_FMAP_METHODS[suffix] for suffix in suffixes if suffix in _FMAP_METHODS}
+    if len(fmap_methods) > 1:
+        raise ValueError(f'Incompatible fieldmap sources: {", ".join(names)}.')
+
+    if fmap_methods:
+        return fmap_methods.pop()
+
+    epis = [suffix for suffix in suffixes if suffix in _EPI_SUFFIXES]
+    if len(epis) > 1:
+        return 'PEPOLAR'
+
+    if len(epis) == 1:
+        return 'ANAT'
+
+    raise ValueError(f'No estimation method fits the fieldmap sources: {", ".join(names)}.')
+
+
 def resolve_jacobian(
     fmap_id: str | None,
     *,
@@ -1131,8 +1231,8 @@ def resolve_jacobian(
     fmap_id
         Identifier of the fieldmap applied to the run, if any.
     estimator_methods
-        Estimation method of each fieldmap estimator fMRIPrep found, keyed by
-        ``bids_id``: sdcflows ``EstimatorType`` members or their names. May be a
+        Estimation method of the run's fieldmap, keyed by ``fmap_id``: sdcflows
+        ``EstimatorType`` members or their names (see :func:`fieldmap_method`). May be a
         function returning them, called only when the decision depends on them.
     fmriprep_configs
         Parsed fMRIPrep configurations that processed the run.
@@ -1143,7 +1243,7 @@ def resolve_jacobian(
     Raises
     ------
     ValueError
-        If the configurations disagree, or ``fmap_id`` is not among the estimators.
+        If the configurations disagree, or the method of ``fmap_id`` is unknown.
 
     """
     if override not in ('auto', 'on', 'off'):
@@ -1181,8 +1281,8 @@ def resolve_jacobian(
     methods = estimator_methods or {}
     if fmap_id not in methods:
         raise ValueError(
-            f'Fieldmap {fmap_id} does not match any estimator fMRIPrep would find '
-            f'({", ".join(sorted(methods)) or "none"}). '
+            f'The estimation method of fieldmap {fmap_id} is unknown, so whether fMRIPrep '
+            'applied Jacobian modulation cannot be decided. '
             'Use --force fmap-jacobian or --ignore fmap-jacobian.'
         )
 
