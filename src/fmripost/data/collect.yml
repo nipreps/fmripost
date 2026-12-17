@@ -68,8 +68,8 @@ anat_extra:
           suffix: dseg
           extension: [.nii.gz, .nii]
 
-# Anatomical-to-template transforms. nipost's bundled "anat" spec only matches
-# from-T1w, while fMRIPrep may also write from-anat or from-T2w.
+# Anatomical-to-template transforms, and back. nipost's bundled "anat" spec only
+# matches from-T1w, while fMRIPrep may also write from-anat or from-T2w.
 anat_transforms:
   per: space
   queries:
@@ -78,6 +78,13 @@ anat_transforms:
         - datatype: anat
           from: [anat, T1w, T2w]
           to: "{space}"
+          mode: image
+          suffix: xfm
+    reverse:
+      entities:
+        - datatype: anat
+          from: "{space}"
+          to: [anat, T1w, T2w]
           mode: image
           suffix: xfm
 

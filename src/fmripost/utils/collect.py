@@ -80,6 +80,8 @@ class RunInputs:
     preproc: dict = dataclasses.field(default_factory=dict)
     #: Anatomical-to-template transforms, keyed by template (cohort-sanitized)
     anat2std: dict = dataclasses.field(default_factory=dict)
+    #: Template-to-anatomical transforms, keyed as ``anat2std``
+    std2anat: dict = dataclasses.field(default_factory=dict)
     #: Anatomical images from nipost's ``anat`` spec (``dseg``, ``t1w_preproc``, ...),
     #: and FreeSurfer's segmentation (``aseg``) if requested and fMRIPrep ran FreeSurfer
     anat: dict = dataclasses.field(default_factory=dict)
@@ -681,6 +683,14 @@ def _query_anat(
     if anat2std:
         out['anat2std'] = anat2std
 
+    std2anat = {
+        template: found['reverse']
+        for template, found in anat['anat_transforms'].items()
+        if 'reverse' in found
+    }
+    if std2anat:
+        out['std2anat'] = std2anat
+
     return out
 
 
@@ -709,7 +719,13 @@ def _merge(merged: dict, found: dict, fmriprep_dir: Path) -> dict:
             out[key] = tuple(dict.fromkeys([*out[key], *value]))
             continue
 
-        if isinstance(value, dict) and key in ('preproc', 'anat2std', 'anat', 'boldrefs'):
+        if isinstance(value, dict) and key in (
+            'preproc',
+            'anat2std',
+            'std2anat',
+            'anat',
+            'boldrefs',
+        ):
             combined = dict(out[key])
             for subkey, subvalue in value.items():
                 if subkey in combined and combined[subkey] != subvalue:
