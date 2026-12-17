@@ -141,3 +141,49 @@ def test_collect_bold_files_raw(tmp_path):
     assert found == ['sub-01_task-rest_echo-1_bold.nii.gz']
     assert layout.query['subject'] == '01'
     assert layout.query['suffix'] == 'bold'
+
+
+def _fieldmap(path, raw_sources=None):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(b'')
+    if raw_sources is not None:
+        sidecar = path.with_name(path.name.removesuffix('.gz').removesuffix('.nii') + '.json')
+        sidecar.write_text(json.dumps({'RawSources': raw_sources}))
+
+    return str(path)
+
+
+def test_estimator_methods(tmp_path):
+    from fmripost.workflows.runs import estimator_methods
+
+    fmap = tmp_path / 'sub-01/fmap'
+    sources = ['bids:raw:sub-01/fmap/sub-01_dir-AP_epi.nii.gz']
+    run_inputs = SimpleNamespace(
+        fmap_id='auto00000',
+        fieldmap={
+            'fieldmap': _fieldmap(
+                fmap / 'sub-01_fmapid-auto00000_desc-preproc_fieldmap.nii.gz', sources
+            ),
+            'coeffs': [
+                _fieldmap(
+                    fmap / 'sub-01_fmapid-auto00000_desc-coeff_fieldmap.nii.gz',
+                    [*sources, 'bids:raw:sub-01/fmap/sub-01_dir-PA_epi.nii.gz'],
+                ),
+            ],
+            'magnitude': _fieldmap(
+                fmap / 'sub-01_fmapid-auto00000_desc-magnitude_fieldmap.nii.gz'
+            ),
+        },
+    )
+    # The arguments fmripost 0.1 needed are still accepted
+    assert estimator_methods(
+        run_inputs=run_inputs,
+        bold_file='bold.nii.gz',
+        configs={},
+        layout=None,
+    ) == {'auto00000': 'PEPOLAR'}
+
+    run_inputs.fieldmap = {
+        'fieldmap': _fieldmap(fmap / 'sub-01_fmapid-auto00001_desc-preproc_fieldmap.nii.gz'),
+    }
+    assert estimator_methods(run_inputs=run_inputs) == {}

@@ -44,17 +44,18 @@ a tool's command line, is passed in as arguments:
 
 Messages go to NiPype's `nipype.workflow` logger.
 
-## Dependency on fMRIPrep
+## Relation to fMRIPrep
 
-`fmripost` still depends on fMRIPrep for `map_fieldmap_estimation`, used to find the
-fieldmap estimator fMRIPrep applied, until it moves to SDCFlows
-([nipreps/sdcflows#582](https://github.com/nipreps/sdcflows/issues/582)).
+`fmripost` reads fMRIPrep's derivatives and records but does not depend on fMRIPrep.
+fMRIPrep is needed only by the tests, which compare resampling with fMRIPrep's.
 
-It is imported lazily, but importing it loads fMRIPrep's configuration, which replaces
-`warnings.warn` for the rest of the process (`fmriprep._warnings`).
+- `fmripost.interfaces.afni.TShift` is a copy of fMRIPrep's, until it moves to NiWorkflows
+  ([nipreps/fmriprep#3758](https://github.com/nipreps/fmriprep/issues/3758)).
+- The estimation method of a run's fieldmap, which decides whether fMRIPrep applied
+  Jacobian modulation, is inferred from the fieldmap's `RawSources` with sdcflows' rules
+  (`fmripost.utils.planning.fieldmap_method`), instead of searching the raw dataset for
+  estimators with fMRIPrep's `map_fieldmap_estimation`.
 
-`fmripost.interfaces.afni.TShift` is a copy of fMRIPrep's, until it moves to NiWorkflows
-([nipreps/fmriprep#3758](https://github.com/nipreps/fmriprep/issues/3758)).
 See [nipreps/fmripost-template#58](https://github.com/nipreps/fmripost-template/issues/58).
 
 ## Development

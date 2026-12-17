@@ -21,8 +21,6 @@ classifiers = [
 dynamic = ["version"]
 dependencies = [
   "acres",
-  # map_fieldmap_estimation, until it moves to SDCFlows (nipreps/sdcflows#582)
-  "fmriprep >= 26.0.0",
   "msgspec >= 0.19",
   "nibabel >= 5.3",
   "nipost[bids] >= 0.4",
@@ -34,7 +32,6 @@ dependencies = [
   "pandas >= 2.3",
   "pybids >= 0.21",
   "pyyaml >= 6.0.2",
-  "sdcflows >= 2.18.0",
   "smriprep >= 0.21.0",
 ]
 
@@ -51,8 +48,12 @@ doc = [
 ]
 test = [
   "coverage[toml] >= 7.6",
+  # Resampling parity checks against fMRIPrep's interfaces
+  "fmriprep >= 26.0.0",
   "pytest >= 8",
   "pytest-cov >= 6",
+  # EstimatorType, to check fieldmap_method's names
+  "sdcflows >= 2.18.0",
   "toml >= 0.10",
 ]
 

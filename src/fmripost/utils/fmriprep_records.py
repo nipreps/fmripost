@@ -7,8 +7,6 @@ These functions do the I/O the pure decision functions in
 .. autofunction:: load_sidecars
 .. autofunction:: read_confounds_columns
 .. autofunction:: detect_dummy_scans
-.. autofunction:: fieldmap_estimator_methods
-.. autofunction:: group_sessions
 
 """
 
@@ -21,7 +19,7 @@ from collections.abc import Iterable, Mapping
 from functools import cache
 from pathlib import Path
 
-from fmripost.utils.planning import agreed_setting, select_fmriprep_configs
+from fmripost.utils.planning import select_fmriprep_configs
 
 LOGGER = logging.getLogger('nipype.workflow')
 
@@ -105,165 +103,3 @@ def _detect_dummy_scans(bold_file: str) -> int:
 
     result = NonsteadyStatesDetector(in_file=bold_file).run()
     return int(pass_dummy_scans(result.outputs.n_dummy, None))
-
-
-def fieldmap_estimator_methods(
-    layout,
-    bold_file: str | Path,
-    subject: str,
-    session: str | None,
-    fmriprep_configs: Mapping[str, Mapping],
-    fmap_id: str,
-    raw_sources: Iterable[str],
-) -> dict[str, object]:
-    """Find the method of the fieldmap estimator fMRIPrep applied to a run.
-
-    Calls fMRIPrep's ``map_fieldmap_estimation`` (``fmriprep/workflows/base.py``) on the
-    raw dataset with the settings of fMRIPrep's configurations (``--ignore fieldmaps``,
-    ``--use-syn-sdc``, ``--force syn-sdc``, the ``fmap`` BIDS filters) and the sessions
-    of the run's processing group.
-
-    The estimator is matched to the fieldmap derivative by its raw sources, not by
-    identifier: sdcflows numbers automatic identifiers (``auto00000``, ...) in the order
-    fMRIPrep found estimators across everything it processed in one call, which cannot
-    be reproduced run by run. The derivative's ``RawSources`` omit anatomical images, so
-    they must be a subset of the estimator's sources.
-
-    Parameters
-    ----------
-    fmap_id
-        Identifier of the fieldmap derivative applied to the run.
-    raw_sources
-        ``RawSources`` of the fieldmap derivative.
-
-    Returns
-    -------
-    methods
-        ``{fmap_id: method}`` (an sdcflows ``EstimatorType``) if exactly one estimator
-        matches, else an empty dictionary.
-
-    Raises
-    ------
-    ValueError
-        If several estimators match.
-
-    """
-    from fmriprep.workflows.base import map_fieldmap_estimation
-    from sdcflows.fieldmaps import clear_registry
-
-    def _names(value):
-        return sorted(value) if isinstance(value, list | tuple | set) else value
-
-    ignore = agreed_setting(fmriprep_configs, 'workflow', 'ignore', [], normalize=_names) or []
-    force = agreed_setting(fmriprep_configs, 'workflow', 'force', [], normalize=_names) or []
-    filters = agreed_setting(fmriprep_configs, 'execution', 'bids_filters', {}) or {}
-
-    # Identifiers and sources are registered globally; start from a clean registry
-    clear_registry()
-    estimators, _ = map_fieldmap_estimation(
-        layout=layout,
-        subject_id=subject,
-        session_id=group_sessions(fmriprep_configs, subject, session),
-        bold_data=[[str(bold_file)]],
-        ignore_fieldmaps='fieldmaps' in ignore,
-        use_syn=agreed_setting(fmriprep_configs, 'workflow', 'use_syn_sdc', False) or False,
-        force_syn='syn-sdc' in force,
-        filters=_unserialize_queries(filters.get('fmap')),
-    )
-    clear_registry()
-
-    sources = {Path(source).name for source in raw_sources}
-    matches = [
-        estimator
-        for estimator in estimators
-        if sources and sources <= {Path(path).name for path in estimator.paths()}
-    ]
-    if len(matches) > 1:
-        raise ValueError(
-            f'The raw sources of fieldmap {fmap_id} match several estimators: '
-            f'{", ".join(estimator.bids_id for estimator in matches)}. '
-            'Use --force fmap-jacobian or --ignore fmap-jacobian.'
-        )
-
-    return {fmap_id: matches[0].method} if matches else {}
-
-
-def _unserialize_queries(filters: Mapping | None) -> dict | None:
-    """Restore the PyBIDS ``Query`` values fMRIPrep wrote to ``fmriprep.toml`` as strings.
-
-    fMRIPrep does the same when it loads its configuration, before it passes the filters
-    to sdcflows; without it, ``'<Query.NONE: 1>'`` would be matched as a label.
-    """
-    if filters is None:
-        return None
-
-    return {entity: _unserialize_query(value) for entity, value in filters.items()}
-
-
-def group_sessions(
-    fmriprep_configs: Mapping[str, Mapping],
-    subject: str,
-    session: str | None,
-) -> str | list[str] | None:
-    """Return the sessions of the processing group fMRIPrep processed a run in.
-
-    Without a session, or when no configuration lists one, the run's session is
-    returned as is (``None`` for all sessions).
-
-    Examples
-    --------
-    >>> configs = {'a': {'execution': {'processing_groups': ['sub-01_ses-a,b', 'sub-02']}}}
-    >>> group_sessions(configs, '01', 'b')
-    ['a', 'b']
-    >>> group_sessions(configs, '02', None) is None
-    True
-    >>> group_sessions({}, '01', 'b')
-    'b'
-
-    """
-    if session is None:
-        return None
-
-    groups = set()
-    for config in fmriprep_configs.values():
-        for group in config.get('execution', {}).get('processing_groups') or []:
-            group_subject, _, labels = group.removeprefix('sub-').partition('_ses-')
-            if group_subject == subject and session in labels.split(','):
-                groups.add(tuple(labels.split(',')))
-
-    if len(groups) == 1:
-        return list(groups.pop())
-
-    return session
-
-
-def _unserialize_query(value):
-    """Restore a PyBIDS ``Query`` written to a TOML configuration.
-
-    TOML has no enum type, so a ``Query`` in ``execution.bids_filters`` is written as
-    its ``repr`` (e.g., ``'<Query.NONE: 1>'``). Only strings of exactly that form are
-    converted; every other value (strings, numbers, booleans, ``None``, ``Query``
-    members) is returned unchanged, and lists are processed element-wise.
-
-    Examples
-    --------
-    >>> _unserialize_query('<Query.NONE: 1>')
-    <Query.NONE: 1>
-    >>> _unserialize_query(['<Query.NONE: 1>', 'rest'])
-    [<Query.NONE: 1>, 'rest']
-    >>> _unserialize_query('<Query.NOPE: 1>')
-    '<Query.NOPE: 1>'
-    """
-    import re
-
-    from bids.layout import Query
-
-    if isinstance(value, list | tuple):
-        return [_unserialize_query(val) for val in value]
-
-    if isinstance(value, str):
-        match = re.fullmatch(r'<Query\.([A-Z_]+): -?\d+>', value)
-        if match and match.group(1) in Query.__members__:
-            return Query[match.group(1)]
-
-    return value
