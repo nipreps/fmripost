@@ -132,8 +132,9 @@ def init_bold_minimal_wf(
         workflow.__desc__ = f'The raw BOLD series was not slice-time corrected, {reason}. '
         return workflow
 
-    from fmriprep.workflows.bold.stc import TShift
     from niworkflows.interfaces.header import CopyXForm
+
+    from fmripost.interfaces.afni import TShift
 
     if stc_skip_vols is None:
         raise ValueError('Slice-timing correction requires the number of dummy scans.')

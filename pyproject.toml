@@ -21,8 +21,7 @@ classifiers = [
 dynamic = ["version"]
 dependencies = [
   "acres",
-  # TShift and map_fieldmap_estimation, until they move upstream:
-  # nipreps/fmriprep#3758 and nipreps/sdcflows#582
+  # map_fieldmap_estimation, until it moves to SDCFlows (nipreps/sdcflows#582)
   "fmriprep >= 26.0.0",
   "msgspec >= 0.19",
   "nibabel >= 5.3",
