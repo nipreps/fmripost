@@ -20,6 +20,7 @@ This is a library, not a BIDS App. It holds the code that is the same in every t
 | `fmripost.workflows.resampling` | Generate BOLD series that fMRIPrep did not write, from the raw data |
 | `fmripost.workflows.runs` | Find the runs to postprocess, and obtain their BOLD series in every planned space |
 | `fmripost.interfaces.confounds` | `FilterDropped`, for CompCor-style metadata |
+| `fmripost.interfaces.afni` | `TShift`, for slice-timing correction |
 | `fmripost.utils.bids` | `check_pipeline_version` |
 | `fmripost.utils.misc` | `check_deps`, `estimate_bold_mem_usage` |
 | `fmripost._warnings` | Route Python warnings to the `py.warnings` logger, on import |
@@ -38,14 +39,15 @@ Messages go to NiPype's `nipype.workflow` logger.
 
 ## Dependency on fMRIPrep
 
-`fmripost` still depends on fMRIPrep, for two names that have not moved upstream yet:
+`fmripost` still depends on fMRIPrep for `map_fieldmap_estimation`, used to find the
+fieldmap estimator fMRIPrep applied, until it moves to SDCFlows
+([nipreps/sdcflows#582](https://github.com/nipreps/sdcflows/issues/582)).
 
-- `TShift`, used for slice-timing correction ([nipreps/fmriprep#3758](https://github.com/nipreps/fmriprep/issues/3758));
-- `map_fieldmap_estimation`, used to find the fieldmap estimator fMRIPrep applied
-  ([nipreps/sdcflows#582](https://github.com/nipreps/sdcflows/issues/582)).
+It is imported lazily, but importing it loads fMRIPrep's configuration, which replaces
+`warnings.warn` for the rest of the process (`fmriprep._warnings`).
 
-Both are imported lazily, but importing either loads fMRIPrep's configuration, which
-replaces `warnings.warn` for the rest of the process (`fmriprep._warnings`).
+`fmripost.interfaces.afni.TShift` is a copy of fMRIPrep's, until it moves to NiWorkflows
+([nipreps/fmriprep#3758](https://github.com/nipreps/fmriprep/issues/3758)).
 See [nipreps/fmripost-template#58](https://github.com/nipreps/fmripost-template/issues/58).
 
 ## Development
