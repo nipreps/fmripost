@@ -1,5 +1,12 @@
 # fMRIPost
 
+[![PyPI - Version](https://img.shields.io/pypi/v/fmripost.svg)](https://pypi.org/project/fmripost/)
+[![PyPI - Python Version](https://img.shields.io/pypi/pyversions/fmripost.svg)](https://pypi.org/project/fmripost/)
+[![Documentation](https://readthedocs.org/projects/fmripost/badge/?version=latest)](https://fmripost.readthedocs.io/en/latest/)
+[![Test Status](https://github.com/nipreps/fmripost/actions/workflows/test.yml/badge.svg)](https://github.com/nipreps/fmripost/actions/workflows/test.yml)
+[![Codecov](https://codecov.io/gh/nipreps/fmripost/branch/main/graph/badge.svg)](https://app.codecov.io/gh/nipreps/fmripost)
+[![License](https://img.shields.io/github/license/nipreps/fmripost)](https://github.com/nipreps/fmripost/blob/main/LICENSE)
+
 Shared code for the fMRIPost tools, which postprocess
 [fMRIPrep](https://github.com/nipreps/fmriprep) derivatives:
 [fMRIPost-AROMA](https://github.com/nipreps/fmripost-aroma),
