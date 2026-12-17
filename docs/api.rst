@@ -42,4 +42,6 @@ Utilities
 .. automodule:: fmripost.utils.misc
    :members:
 
+.. automodule:: fmripost.utils.transforms
+
 .. automodule:: fmripost.data

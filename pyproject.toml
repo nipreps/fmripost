@@ -25,6 +25,7 @@ dependencies = [
   "nibabel >= 5.3",
   "nipost[bids] >= 0.4",
   "nipype >= 1.12.0",
+  "nireports >= 26.1.0",
   "nitransforms >= 25.0.1",
   "niworkflows >= 1.17.0",
   "numpy >= 2.2",
@@ -32,6 +33,7 @@ dependencies = [
   "pandas >= 2.3",
   "pybids >= 0.21",
   "pyyaml >= 6.0.2",
+  "scipy >= 1.15",
   "smriprep >= 0.21.0",
 ]
 

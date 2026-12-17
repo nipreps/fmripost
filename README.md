@@ -26,7 +26,8 @@ This is a library, not a BIDS App. It holds the code that is the same in every t
 | `fmripost.interfaces.nipost` | Resample a BOLD series in one step (head motion, susceptibility distortion, normalization) with nipost |
 | `fmripost.workflows.resampling` | Generate BOLD series that fMRIPrep did not write, from the raw data |
 | `fmripost.workflows.runs` | Find the runs to postprocess, and obtain their BOLD series in every planned space |
-| `fmripost.interfaces.confounds` | `FilterDropped`, for CompCor-style metadata |
+| `fmripost.interfaces.confounds` | `FilterDropped`, for CompCor-style metadata; `AFNIMotionParams`, motion parameters from head-motion transforms; `FMRISummary`, the carpet plot |
+| `fmripost.utils.transforms` | Conversion between AFNI 3dvolreg motion parameters and RAS+ affines |
 | `fmripost.interfaces.afni` | `TShift`, for slice-timing correction |
 | `fmripost.utils.bids` | `check_pipeline_version` |
 | `fmripost.utils.misc` | `check_deps`, `estimate_bold_mem_usage` |
@@ -51,6 +52,10 @@ fMRIPrep is needed only by the tests, which compare resampling with fMRIPrep's.
 
 - `fmripost.interfaces.afni.TShift` is a copy of fMRIPrep's, until it moves to NiWorkflows
   ([nipreps/fmriprep#3758](https://github.com/nipreps/fmriprep/issues/3758)).
+- `fmripost.interfaces.confounds.AFNIMotionParams` (with `fmripost.utils.transforms`) and
+  `FMRISummary` are copies of fMRIPrep's, until they move to NiWorkflows and NiReports
+  ([nipreps/fmriprep#3757](https://github.com/nipreps/fmriprep/issues/3757),
+  [nipreps/nireports#314](https://github.com/nipreps/nireports/issues/314)).
 - The estimation method of a run's fieldmap, which decides whether fMRIPrep applied
   Jacobian modulation, is inferred from the fieldmap's `RawSources` with sdcflows' rules
   (`fmripost.utils.planning.fieldmap_method`), instead of searching the raw dataset for
