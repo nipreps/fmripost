@@ -1,0 +1,45 @@
+###
+API
+###
+
+*****************
+Collect and plan
+*****************
+
+.. automodule:: fmripost.utils.collect
+
+.. automodule:: fmripost.utils.planning
+
+.. automodule:: fmripost.utils.fmriprep_records
+
+*********
+Workflows
+*********
+
+.. automodule:: fmripost.workflows.runs
+
+.. automodule:: fmripost.workflows.resampling
+
+**********
+Interfaces
+**********
+
+.. automodule:: fmripost.interfaces.nipost
+
+.. automodule:: fmripost.interfaces.afni
+   :members:
+
+.. automodule:: fmripost.interfaces.confounds
+   :members:
+
+*********
+Utilities
+*********
+
+.. automodule:: fmripost.utils.bids
+   :members:
+
+.. automodule:: fmripost.utils.misc
+   :members:
+
+.. automodule:: fmripost.data
