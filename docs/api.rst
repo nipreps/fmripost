@@ -22,6 +22,8 @@ Workflows
 
 .. automodule:: fmripost.workflows.echoes
 
+.. automodule:: fmripost.workflows.surfaces
+
 **********
 Interfaces
 **********

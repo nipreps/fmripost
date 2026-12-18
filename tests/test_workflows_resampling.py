@@ -305,3 +305,9 @@ def test_get_target_grid_nonstandard(files):
 
     func = get_target_grid(_plan(files, space='func', spec={}, kind='func'), run_inputs)
     assert func == TargetGrid(fixed_image=files['boldref'])
+
+
+def test_get_target_grid_explicit_image(files):
+    """A plan with a target image (a CIFTI atlas) is resampled on its grid."""
+    plan = dataclasses.replace(_plan(files), target_image=files['target'])
+    assert get_target_grid(plan, _run_inputs(files)) == TargetGrid(fixed_image=files['target'])

@@ -48,7 +48,12 @@ def get_target_grid(plan: SpacePlan, run_inputs: RunInputs) -> TargetGrid:
     - ``T1w``/``anat``: the extent of the anatomical reference, clipped to its brain
       mask, at the resolution of the BOLD reference.
     - ``func``/``boldref``: the run's coregistration BOLD reference.
+    - Any space with a :attr:`~fmripost.utils.planning.SpacePlan.target_image` (the
+      CIFTI atlas, for the MNI152NLin6Asym series of a generated CIFTI): that image.
     """
+    if plan.target_image:
+        return TargetGrid(fixed_image=plan.target_image)
+
     if plan.kind == 'func':
         return TargetGrid(fixed_image=run_inputs.boldrefs['run'])
 
