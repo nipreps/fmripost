@@ -42,7 +42,18 @@ class _NiPostResampleInputSpec(BaseInterfaceInputSpec):
         File(exists=True),
         desc='Transforms from the run boldref to the anatomical reference, in order',
     )
-    anat2std_xfm = File(exists=True, desc='Anatomical-to-template transform')
+    anat2target_xfms = InputMultiObject(
+        File(exists=True),
+        desc='Transforms from where the coregistration ends to the target, in order',
+    )
+    anat2target_inverse = InputMultiObject(
+        traits.Bool,
+        desc='Whether each of anat2target_xfms is inverted (default: none is)',
+    )
+    anat2std_xfm = File(
+        exists=True,
+        desc='Anatomical-to-template transform, applied after anat2target_xfms',
+    )
     run2fmap_xfm = File(exists=True, desc='Transform from the run boldref to the fieldmap')
     fmap_coeffs = InputMultiObject(
         File(exists=True),
@@ -72,9 +83,10 @@ class NiPostResample(SimpleInterface):
     """Resample a BOLD series to a target grid, applying head-motion correction,
     susceptibility-distortion correction and spatial normalization in one step.
 
-    The transform chain is ``[hmc_xfm, *coreg_xfms, anat2std_xfm]``; leave out
-    ``anat2std_xfm`` to resample to the anatomical reference, and ``coreg_xfms`` too
-    to resample to the run's BOLD reference.
+    The transform chain is ``[hmc_xfm, *coreg_xfms, *anat2target_xfms, anat2std_xfm]``,
+    where only ``anat2target_xfms`` may be inverted (``anat2target_inverse``). Leave out
+    the transforms after the coregistration to resample to the anatomical reference,
+    and ``coreg_xfms`` too to resample to the run's BOLD reference.
 
     As in fMRIPrep's ``ResampleSeries``, the series is reoriented to positive direction
     cosines and the readout is read from the metadata only when a fieldmap applies.
@@ -92,13 +104,27 @@ class NiPostResample(SimpleInterface):
         source = nb.load(self.inputs.bold_file)
         target = nb.load(self.inputs.target_ref)
 
-        run2target = list(_defined(self.inputs.coreg_xfms) or [])
+        coreg = list(_defined(self.inputs.coreg_xfms) or [])
+        anat2target = list(_defined(self.inputs.anat2target_xfms) or [])
+        anat_inverse = list(_defined(self.inputs.anat2target_inverse) or [])
+        anat_inverse = anat_inverse or [False] * len(anat2target)
+        if len(anat_inverse) != len(anat2target):
+            raise ValueError(
+                f'anat2target_inverse has {len(anat_inverse)} flags for '
+                f'{len(anat2target)} transforms'
+            )
+
         if isdefined(self.inputs.anat2std_xfm):
-            run2target.append(self.inputs.anat2std_xfm)
+            anat2target.append(self.inputs.anat2std_xfm)
+            anat_inverse.append(False)
+
+        run2target = coreg + anat2target
+        run2target_inverse = [False] * len(coreg) + anat_inverse
 
         bold2target = [self.inputs.hmc_xfm] if isdefined(self.inputs.hmc_xfm) else []
+        bold2target_inverse = [False] * len(bold2target) + run2target_inverse
         bold2target += run2target
-        transforms = load_transforms(bold2target, [False])
+        transforms = load_transforms(bold2target, bold2target_inverse or [False])
 
         fieldmap = gradient = pe_info = None
         if _defined(self.inputs.fmap_coeffs):
@@ -109,7 +135,7 @@ class NiPostResample(SimpleInterface):
             # Maps target points into the fieldmap space
             fmap2target = load_transforms(
                 [self.inputs.run2fmap_xfm, *run2target],
-                [True] + [False] * len(run2target),
+                [True, *run2target_inverse],
             )
             fieldmap = reconstruct_fieldmap(coefficients, target, fmap2target)
             if self.inputs.jacobian:

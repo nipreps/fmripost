@@ -156,6 +156,42 @@ def test_resample_matches_fmriprep(inputs, tmp_path, monkeypatch, fieldmap, jaco
     assert np.count_nonzero(ours.get_fdata()) > 0.5 * ours.get_fdata().size
 
 
+def test_resample_inverted_chain(inputs, tmp_path, monkeypatch):
+    """An inverted anat2target transform equals its forward file, fieldmap included."""
+    monkeypatch.chdir(tmp_path)
+    std2anat = tmp_path / 'std2anat.txt'
+    forward = nt.linear.load(inputs['anat2std'])
+    nt.linear.Affine(np.linalg.inv(forward.matrix)).to_filename(std2anat, fmt='itk')
+    common = {
+        'bold_file': inputs['bold'],
+        'metadata': METADATA,
+        'target_ref': inputs['target'],
+        'hmc_xfm': inputs['hmc'],
+        'coreg_xfms': [inputs['coreg']],
+        'run2fmap_xfm': inputs['run2fmap'],
+        'fmap_coeffs': [inputs['coeffs']],
+    }
+
+    expected = NiPostResample(**common, anat2std_xfm=inputs['anat2std']).run()
+    inverted = NiPostResample(
+        **common,
+        anat2target_xfms=[str(std2anat)],
+        anat2target_inverse=[True],
+    ).run()
+    assert np.allclose(
+        nb.load(inverted.outputs.out_file).get_fdata(),
+        nb.load(expected.outputs.out_file).get_fdata(),
+        atol=1e-3,
+    )
+
+    with pytest.raises(ValueError, match='2 flags for 1 transforms'):
+        NiPostResample(
+            **common,
+            anat2target_xfms=[str(std2anat)],
+            anat2target_inverse=[True, False],
+        ).run()
+
+
 def test_fieldmap_changes_output(inputs, tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     common = {

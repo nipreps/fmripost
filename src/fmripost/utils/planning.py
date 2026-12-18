@@ -1,9 +1,12 @@
 """Decide, per run, how to obtain each output space and how fMRIPrep processed the run.
 
-Every function here is pure: it takes already-collected derivatives and parsed
-metadata, and does no I/O. Finding and loading the inputs is the caller's job.
+Every function here takes already-collected derivatives and parsed metadata. Finding
+and loading the inputs is the caller's job. The only I/O is in :func:`plan_run` and
+:func:`find_anat_chain`, which fetch the TemplateFlow transforms a chain passes through.
 
 .. autofunction:: plan_run
+.. autofunction:: find_anat_chain
+.. autofunction:: anat_aliases
 .. autofunction:: get_output_spaces
 .. autofunction:: select_fmriprep_configs
 .. autofunction:: newest_fmriprep_configs
@@ -105,13 +108,51 @@ class SpacePlan:
     bold: str | None = None
     #: Collected brain mask (``action == 'collect'``)
     mask: str | None = None
-    #: Anatomical-to-template transform (``action == 'generate'``, template spaces)
+    #: The single anatomical-to-template transform, when the chain is one forward file.
+    #: Kept for plans built before :attr:`anat2target`; read :attr:`anat_chain` instead.
     anat2std: str | None = None
+    #: Transforms from the space the coregistration ends in to the target, in nipost
+    #: order (``action == 'generate'``; template and anatomical spaces). Empty when the
+    #: coregistration already ends in the target.
+    anat2target: tuple[str, ...] = ()
+    #: Whether each transform in :attr:`anat2target` is inverted
+    anat2target_inverse: tuple[bool, ...] = ()
+    #: How a generated volume series is made: ``'single'`` (from the raw series),
+    #: ``'echoes'`` or ``'boldref'`` (multi-echo runs)
+    source: Literal['single', 'echoes', 'boldref'] = 'single'
+    #: Keys of the internal plans this plan is built from (surfaces, CIFTI)
+    depends_on: tuple[str, ...] = ()
+    #: TemplateFlow files resolved during planning (spheres, CIFTI atlases), by role
+    template_files: dict = dataclasses.field(default_factory=dict)
 
     @property
     def key(self) -> str:
         """The reference key of the space (see :func:`~.collect.reference_key`)."""
         return reference_key(self.space, self.spec)
+
+    @property
+    def anat_chain(self) -> tuple[tuple[str, ...], tuple[bool, ...]]:
+        """The transforms after the coregistration, and whether each is inverted.
+
+        :attr:`anat2target`, or for a template plan that only has :attr:`anat2std`,
+        that file.
+
+        Examples
+        --------
+        >>> SpacePlan('MNI152NLin6Asym', {}, 'generate', 'template', anat2std='x.h5').anat_chain
+        (('x.h5',), (False,))
+        >>> SpacePlan('T1w', {}, 'generate', 'anat').anat_chain
+        ((), ())
+
+        """
+        if self.anat2target:
+            inverse = self.anat2target_inverse or (False,) * len(self.anat2target)
+            return tuple(self.anat2target), tuple(inverse)
+
+        if self.kind == 'template' and self.anat2std:
+            return (self.anat2std,), (False,)
+
+        return (), ()
 
     @property
     def entities(self) -> dict:
@@ -368,10 +409,12 @@ def plan_run(
     boldref-space brain mask, the fieldmap coefficients when a fieldmap applies to the
     run (with its boldref-to-fieldmap transform), and depending on the kind of space:
 
-    - template: the coregistration chain and the anatomical-to-template transform, and
-      the run's coregistration BOLD reference without a resolution;
+    - template: the coregistration chain, a chain of transforms from where it ends to
+      the template (see :func:`find_anat_chain`), and the run's coregistration BOLD
+      reference without a resolution;
     - ``T1w``/``anat``: the coregistration chain, the anatomical reference image and
-      its brain mask, and the run's coregistration BOLD reference;
+      its brain mask, a chain from where the coregistration ends to the reference
+      (usually empty), and the run's coregistration BOLD reference;
     - ``func``/``boldref``: the run's coregistration BOLD reference.
 
     The processing space and the required references are always planned, and marked
@@ -452,10 +495,20 @@ def plan_run(
             has_raw_bold,
             multi_echo,
         )
+        chain, inverse = (), ()
+        target = _chain_target(run_inputs, space, spec, kind)
+        if target and run_inputs.coreg_chain:
+            try:
+                chain, inverse = find_anat_chain(run_inputs, target)
+            except (ValueError, FileNotFoundError) as error:
+                start = f'from {run_inputs.coreg_target} ' if run_inputs.coreg_target else ''
+                missing.append(f'transform chain {start}to {target} ({error})')
+
         if missing:
             failures.append((key, missing))
             continue
 
+        single = kind == 'template' and len(chain) == 1 and not inverse[0]
         plans.append(
             SpacePlan(
                 space=space,
@@ -463,9 +516,9 @@ def plan_run(
                 action='generate',
                 kind=kind,
                 internal=is_internal,
-                anat2std=(
-                    run_inputs.anat2std[template_key(space, spec)] if kind == 'template' else None
-                ),
+                anat2std=chain[0] if single else None,
+                anat2target=chain,
+                anat2target_inverse=inverse,
             )
         )
 
@@ -482,6 +535,141 @@ def plan_run(
         )
 
     return RunPlan(spaces=tuple(plans), processing_key=processing_key)
+
+
+def anat_aliases(run_inputs: RunInputs) -> dict[str, str]:
+    """Return the space labels that name fMRIPrep's anatomical reference.
+
+    fMRIPrep calls the anatomical reference ``anat`` as well as by its modality
+    (``T1w``, or ``T2w`` on T2w-only data), so ``anat`` is an alias of
+    :attr:`~.collect.RunInputs.anat_ref`. Nothing else is: when the reference is T1w,
+    ``T2w`` is a different space, reached through a transform.
+
+    Examples
+    --------
+    >>> anat_aliases(RunInputs(bold_file='bold.nii.gz', entities={}, anat={'t1w_preproc': 'x'}))
+    {'anat': 'T1w'}
+    >>> anat_aliases(RunInputs(bold_file='bold.nii.gz', entities={}))
+    {}
+
+    """
+    return {'anat': run_inputs.anat_ref} if run_inputs.anat_ref else {}
+
+
+def find_anat_chain(
+    run_inputs: RunInputs,
+    target: str,
+) -> tuple[tuple[str, ...], tuple[bool, ...]]:
+    """Find the transforms from the space the coregistration ends in to ``target``.
+
+    The chain starts where the run's coregistration ends
+    (:attr:`~.collect.RunInputs.coreg_target`), so ``[hmc, *coreg_chain, *chain]``
+    always connects. It is searched among fMRIPrep's anatomical transforms
+    (:attr:`~.collect.RunInputs.anat_xfms`) with :func:`nipost.find_transform_chain`,
+    which adds TemplateFlow's template-to-template transforms (and downloads the ones
+    it uses) when fMRIPrep's alone don't reach ``target``. ``anat`` and the anatomical
+    reference's modality are the same space (see :func:`anat_aliases`).
+
+    Inputs without ``anat_xfms``, such as those built by hand, use the direct
+    anatomical-to-template transform in ``anat2std``, as before fMRIPost 0.4.
+
+    Parameters
+    ----------
+    run_inputs
+        The run's collected derivatives.
+    target
+        The space to reach: a template, as :func:`~.collect.template_key` writes it
+        (e.g., ``MNIPediatricAsym+1``), or an anatomical space (``T1w``, ``T2w``).
+
+    Returns
+    -------
+    chain, inverse
+        The transforms, in nipost order, and whether each is inverted. Both are empty
+        when the coregistration already ends in ``target``.
+
+    Raises
+    ------
+    ValueError
+        If no chain reaches ``target`` (:class:`nipost.NoTransformChainError`), two
+        transforms link the same two spaces, or the coregistration's target space is
+        unknown.
+    FileNotFoundError
+        If a TemplateFlow transform on the chain can't be fetched.
+
+    """
+    from nipost import find_transform_chain
+
+    aliases = anat_aliases(run_inputs)
+    if not run_inputs.anat_xfms:
+        if target in run_inputs.anat2std:
+            return (run_inputs.anat2std[target],), (False,)
+
+        if target in ('anat', 'T1w', 'T2w'):
+            return (), ()
+
+        raise ValueError(f'no transform from the anatomical reference to {target}')
+
+    source = run_inputs.coreg_target
+    if source is None:
+        last = Path(run_inputs.coreg_chain[-1]).name if run_inputs.coreg_chain else None
+        raise ValueError(
+            f"the coregistration chain's target space is unknown ({last} has no 'to' entity)"
+        )
+
+    # nipost only reads the transforms' names, so the anatomical reference's labels are
+    # unified by searching copies of the names, which are then mapped back
+    originals = {}
+    for path in run_inputs.anat_xfms:
+        aliased = _alias_path(path, aliases)
+        if originals.get(aliased, path) != path:
+            raise ValueError(
+                f'two transforms link the same spaces, as {aliases}: {originals[aliased]}, {path}'
+            )
+        originals[aliased] = path
+
+    paths, inverse = find_transform_chain(
+        aliases.get(source, source),
+        aliases.get(target, target),
+        list(originals),
+    )
+    chain = tuple(originals.get(str(path), str(path)) for path in paths)
+    return chain, tuple(inverse)
+
+
+_SPACE_ENTITY = re.compile(r'(^|_)(from|to)-([A-Za-z0-9+]+)(?=_)')
+
+
+def _alias_path(path: str, aliases: Mapping[str, str]) -> str:
+    """Rewrite the ``from`` and ``to`` entities of a transform's name with ``aliases``.
+
+    Examples
+    --------
+    >>> _alias_path('/d/sub-01_from-anat_to-MNI152NLin6Asym_mode-image_xfm.h5', {'anat': 'T1w'})
+    '/d/sub-01_from-T1w_to-MNI152NLin6Asym_mode-image_xfm.h5'
+
+    """
+    name = Path(path).name
+    aliased = _SPACE_ENTITY.sub(
+        lambda match: f'{match[1]}{match[2]}-{aliases.get(match[3], match[3])}',
+        name,
+    )
+    return str(Path(path).with_name(aliased))
+
+
+def _chain_target(run_inputs: RunInputs, space: str, spec: dict, kind: str) -> str | None:
+    """Return the space the transforms after the coregistration must reach, if any.
+
+    For the ``anat`` kind it is the anatomical reference: ``T1w`` for the ``T1w``
+    space, and :attr:`~.collect.RunInputs.anat_ref` for ``anat`` (``None`` when there
+    is no reference, which planning reports as missing).
+    """
+    if kind == 'template':
+        return template_key(space, spec)
+
+    if kind == 'anat':
+        return 'T1w' if space == 'T1w' else run_inputs.anat_ref
+
+    return None
 
 
 def _missing_for_generation(
@@ -511,13 +699,8 @@ def _missing_for_generation(
         ]
 
     if kind == 'template':
-        required += [
-            ('coregistration transforms', run_inputs.coreg_chain),
-            (
-                f'anatomical-to-{template_key(space, spec)} transform',
-                run_inputs.anat2std.get(template_key(space, spec)),
-            ),
-        ]
+        # The transforms from the anatomical reference are checked by find_anat_chain
+        required.append(('coregistration transforms', run_inputs.coreg_chain))
     elif kind == 'anat':
         reference = run_inputs.anat.get('t1w_preproc')
         if space == 'anat':
