@@ -6,11 +6,14 @@ from types import SimpleNamespace
 
 import pytest
 
+from fmripost.utils.planning import RunPlan, SpacePlan
 from fmripost.workflows.runs import (
     bold_filters,
     clean_datasinks,
     fmriprep_dirs,
+    init_space_buffers,
     log_run_inputs,
+    space_sources,
     warn_or_raise,
 )
 
@@ -20,6 +23,25 @@ def test_warn_or_raise_warns(caplog):
         warn_or_raise('Something is off')
 
     assert 'Something is off' in caplog.text
+
+
+def test_surface_plans_not_built_yet():
+    """Surface plans are planned, but nothing builds them yet."""
+    bold = {'L': 'hemi-L_bold.func.gii', 'R': 'hemi-R_bold.func.gii'}
+    surface = SpacePlan('fsLR', {'den': '32k'}, 'collect', 'surface', bold=bold)
+    assert space_sources(surface, bold_file='bold.nii.gz', run_inputs=None) == list(bold.values())
+
+    plan = RunPlan(spaces=(surface,), processing_key='fsLR:den-32k')
+    with pytest.raises(NotImplementedError, match='not built yet: fsLR:den-32k'):
+        init_space_buffers(
+            None,
+            plan=plan,
+            bold_file='bold.nii.gz',
+            metadata={},
+            run_inputs=None,
+            fmriprep_dirs=[],
+            omp_nthreads=1,
+        )
 
 
 def test_warn_or_raise_raises():

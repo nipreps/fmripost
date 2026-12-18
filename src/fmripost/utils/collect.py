@@ -461,8 +461,10 @@ def collect_run(
     references
         Output references as ``(space, spec)`` pairs. When any is a surface space
         (``fsnative``, or a TemplateFlow template with a sphere and a ``den``),
-        fMRIPrep's cortical surfaces and spheres are collected too, and its surface
-        settings are read from its configurations (``fmriprep_settings``).
+        fMRIPrep's cortical surfaces and spheres are collected too, as is its series in
+        the anatomical reference (``anat``), which generated surfaces are sampled from,
+        and its surface settings are read from its configurations
+        (``fmriprep_settings``).
     cifti_density
         Grayordinate density (``91k`` or ``170k``) of the CIFTI dense time series to
         collect; ``None`` collects none. With a density, fMRIPrep's surface settings
@@ -486,6 +488,9 @@ def collect_run(
     entities = run_entities(bold_file, filters)
     references = _unique_references([processing_space, *required_references, *references])
     with_surfaces = any(_is_surface(space, spec) for space, spec in references)
+    if with_surfaces:
+        # Generated surfaces are sampled from the series in the anatomical reference
+        references = _unique_references([*references, ('anat', {})])
 
     merged: dict = {}
     for fmriprep_dir in fmriprep_dirs:

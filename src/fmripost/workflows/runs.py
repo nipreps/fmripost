@@ -149,6 +149,12 @@ def init_space_buffers(
 
     from fmripost.workflows.resampling import init_bold_minimal_wf
 
+    surfaces = [space_plan.key for space_plan in plan.spaces if space_plan.kind == 'surface']
+    if surfaces:
+        raise NotImplementedError(
+            f'Surface outputs can be planned but not built yet: {", ".join(surfaces)}.'
+        )
+
     buffers = {}
     for space_plan in plan.spaces:
         buffers[space_plan.key] = pe.Node(
@@ -368,6 +374,9 @@ def space_sources(space_plan, *, bold_file, run_inputs):
     and every transform applied to them.
     """
     if space_plan.action == 'collect':
+        if space_plan.kind == 'surface':
+            return [space_plan.bold['L'], space_plan.bold['R']]
+
         # The series is masked, and reconstructed, with its mask
         return [space_plan.bold, space_plan.mask]
 

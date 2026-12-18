@@ -347,13 +347,242 @@ def test_plan_unsupported_space():
         plan_run(_run_inputs(), [('T2w', {})], has_raw_bold=True)
 
 
-def test_plan_refuses_surface_spaces():
-    with pytest.raises(ValueError, match='cannot be planned yet: fsLR:den-32k, fsnative'):
-        plan_run(
-            _run_inputs(),
-            [MNI6, ('fsLR', {'den': '32k'}), ('fsnative', {})],
-            has_raw_bold=True,
+def _pair(name):
+    return {'L': f'hemi-L_{name}', 'R': f'hemi-R_{name}'}
+
+
+#: Surfaces as fMRIPrep writes them with --cifti-output and MSMSulc
+SURFACES = {
+    'white': _pair('white.surf.gii'),
+    'pial': _pair('pial.surf.gii'),
+    'midthickness': _pair('midthickness.surf.gii'),
+    'cortex_mask': _pair('desc-cortex_mask.label.gii'),
+    'spheres': {
+        'fsLR:desc-msmsulc': _pair('space-fsLR_desc-msmsulc_sphere.surf.gii'),
+        'fsLR:desc-reg': _pair('space-fsLR_desc-reg_sphere.surf.gii'),
+        'fsaverage:desc-reg': _pair('space-fsaverage_desc-reg_sphere.surf.gii'),
+    },
+    'resampled_surfaces': {
+        'fsLR:den-32k': {'midthickness': _pair('space-fsLR_den-32k_midthickness.surf.gii')},
+    },
+}
+FSLR = ('fsLR', {'den': '32k'})
+
+
+@pytest.fixture
+def templateflow(monkeypatch):
+    """Replace TemplateFlow's sphere listing and fetching; record what is fetched."""
+    offered = {
+        ('fsLR', None, '32k'): ((None, None), ('fsaverage', None)),
+        ('onavg', None, '41k'): ((None, None), ('fsLR', None)),
+        ('dhcpAsym', '42', '41k'): (('fsaverage', 'reg'),),
+        ('onavg', None, '164k'): ((None, None),),
+    }
+    fetched = []
+
+    def fetch(template, cohort, space, desc, density):
+        fetched.append((template, cohort, space, desc, density))
+        return _pair(f'tpl-{template}_space-{space}_den-{density}_sphere.surf.gii')
+
+    monkeypatch.setattr(
+        planning,
+        '_template_sphere_spaces',
+        lambda template, cohort, density: offered.get((template, cohort, density), ()),
+    )
+    monkeypatch.setattr(planning, '_fetch_template_sphere', fetch)
+    return fetched
+
+
+def _surface_plan(run_inputs, spaces, **kwargs):
+    plan = plan_run(run_inputs, spaces, has_raw_bold=True, **kwargs)
+    return plan, {item.key: item for item in plan.spaces}
+
+
+def test_plan_surfaces_collected(templateflow):
+    run_inputs = _run_inputs(
+        surfaces=SURFACES,
+        preproc={'fsLR:den-32k': {'bold': _pair('space-fsLR_den-32k_bold.func.gii')}},
+    )
+    plan, by_key = _surface_plan(run_inputs, [FSLR])
+
+    assert by_key['fsLR:den-32k'].action == 'collect'
+    assert by_key['fsLR:den-32k'].bold == _pair('space-fsLR_den-32k_bold.func.gii')
+    # Nothing is sampled, so no anatomical series is planned
+    assert 'anat' not in by_key
+    assert templateflow == []
+
+
+def test_plan_surfaces_generated(templateflow):
+    run_inputs = _run_inputs(surfaces=SURFACES, goodvoxels_mask='goodvoxels.nii.gz')
+    plan, by_key = _surface_plan(run_inputs, [('fsnative', {}), FSLR])
+
+    # Sampled from an internal series in the anatomical reference
+    assert by_key['anat'].internal
+    assert by_key['anat'].kind == 'anat'
+    assert [space.key for space in plan.outputs] == ['fsnative', 'fsLR:den-32k']
+    ordered = [space.key for space in plan.topological()]
+    assert ordered.index('anat') < ordered.index('fsnative') < ordered.index('fsLR:den-32k')
+    assert sorted(ordered) == sorted(by_key)
+
+    fsnative = by_key['fsnative']
+    assert (fsnative.action, fsnative.depends_on) == ('generate', ('anat',))
+    assert fsnative.goodvoxels_mask == 'goodvoxels.nii.gz'
+    assert fsnative.subject_sphere is None
+
+    # fMRIPrep's own fsLR sphere (MSMSulc's, since it wrote one) and TemplateFlow's
+    fslr = by_key['fsLR:den-32k']
+    assert fslr.subject_sphere == 'fsLR:desc-msmsulc'
+    assert templateflow == [('fsLR', None, None, None, '32k')]
+    assert fslr.template_files['sphere'] == _pair('tpl-fsLR_space-None_den-32k_sphere.surf.gii')
+    assert fslr.resampled_midthickness == _pair('space-fsLR_den-32k_midthickness.surf.gii')
+
+
+@pytest.mark.parametrize(
+    ('run_msmsulc', 'spheres', 'expected'),
+    [
+        (False, SURFACES['spheres'], 'fsLR:desc-reg'),
+        (True, SURFACES['spheres'], 'fsLR:desc-msmsulc'),
+        (None, {'fsLR:desc-reg': _pair('reg')}, 'fsLR:desc-reg'),
+    ],
+)
+def test_plan_surfaces_msmsulc(templateflow, run_msmsulc, spheres, expected):
+    run_inputs = _run_inputs(
+        surfaces={**SURFACES, 'spheres': spheres},
+        fmriprep_settings={'run_msmsulc': run_msmsulc},
+    )
+    _, by_key = _surface_plan(run_inputs, [FSLR])
+    assert by_key['fsLR:den-32k'].subject_sphere == expected
+
+
+def test_plan_surfaces_msmsulc_missing(templateflow):
+    """fMRIPrep's records say it ran MSMSulc, but only its reg sphere is there."""
+    run_inputs = _run_inputs(
+        surfaces={**SURFACES, 'spheres': {'fsLR:desc-reg': _pair('reg')}},
+        fmriprep_settings={'run_msmsulc': True},
+    )
+    with pytest.raises(ValueError, match='MSMSulc fsLR sphere'):
+        _surface_plan(run_inputs, [FSLR])
+
+
+def test_plan_surfaces_sphere_order(templateflow):
+    """The template's own sphere, then fsLR's, then any other space TemplateFlow has."""
+    spheres = {**SURFACES['spheres'], 'dhcpAsym:desc-reg': _pair('dhcp')}
+    run_inputs = _run_inputs(surfaces={**SURFACES, 'spheres': spheres})
+    onavg = ('onavg', {'den': '41k'})
+    dhcp = ('dhcpAsym', {'cohort': '42', 'den': '41k'})
+    _, by_key = _surface_plan(run_inputs, [onavg, dhcp])
+
+    # fMRIPrep wrote no onavg sphere: fsLR's, with tpl-onavg_space-fsLR
+    assert by_key['onavg:den-41k'].subject_sphere == 'fsLR:desc-msmsulc'
+    assert by_key['onavg:den-41k'].resampled_midthickness is None
+    # fMRIPrep's dhcpAsym sphere has no cohort, so it doesn't match cohort 42; the only
+    # TemplateFlow sphere of cohort 42 at 41k is in fsaverage, with desc-reg
+    assert by_key['dhcpAsym:cohort-42:den-41k'].subject_sphere == 'fsaverage:desc-reg'
+    assert templateflow == [
+        ('onavg', None, 'fsLR', None, '41k'),
+        ('dhcpAsym', '42', 'fsaverage', 'reg', '41k'),
+    ]
+
+
+def test_plan_surfaces_failures(templateflow):
+    # No sphere pair: TemplateFlow has only onavg's own 164k sphere
+    run_inputs = _run_inputs(surfaces=SURFACES)
+    with pytest.raises(ValueError, match='registration spheres') as excinfo:
+        _surface_plan(run_inputs, [('onavg', {'den': '164k'})])
+
+    assert (
+        'a pair of registration spheres for onavg den-164k: fMRIPrep wrote spheres '
+        'fsLR:desc-msmsulc, fsaverage:desc-reg, and TemplateFlow has spheres of onavg '
+        'den-164k in onavg itself'
+    ) in str(excinfo.value)
+
+    # No surfaces at all, and no anatomical series to sample from
+    run_inputs = _run_inputs(anat={}, preproc={'MNI152NLin6Asym:res-2': _preproc_pair()})
+    with pytest.raises(ValueError, match='Cannot generate') as excinfo:
+        _surface_plan(run_inputs, [('fsnative', {})])
+
+    message = str(excinfo.value)
+    assert '- anat: missing preprocessed anatomical reference' in message
+    assert (
+        "- fsnative: missing fMRIPrep's white surfaces, fMRIPrep's pial surfaces, "
+        "fMRIPrep's midthickness surfaces, the anat series the surfaces are sampled from"
+    ) in message
+
+
+def _preproc_pair():
+    return {'bold': 'mni6_bold.nii.gz', 'mask': 'mni6_mask.nii.gz'}
+
+
+def test_plan_surfaces_from_requested_t1w(templateflow):
+    """A requested T1w series is the anatomical series when the reference is T1w."""
+    preproc = {'MNI152NLin6Asym:res-2': _preproc_pair(), 'T1w': _preproc_pair()}
+    run_inputs = _run_inputs(surfaces=SURFACES, preproc=preproc)
+    plan, by_key = _surface_plan(run_inputs, [('T1w', {}), ('fsnative', {})])
+
+    assert 'anat' not in by_key
+    assert by_key['fsnative'].depends_on == ('T1w',)
+    # Every volume was collected, so the raw series isn't needed
+    assert by_key['T1w'].action == 'collect'
+    assert not plan.needs_raw
+
+
+def test_plan_surfaces_collected_anat_series(templateflow):
+    """Surfaces sampled from fMRIPrep's anatomical-reference series need no raw BOLD."""
+    preproc = {'MNI152NLin6Asym:res-2': _preproc_pair(), 'anat': _preproc_pair()}
+    run_inputs = _run_inputs(surfaces=SURFACES, preproc=preproc)
+    plan = plan_run(run_inputs, [('fsnative', {})], has_raw_bold=False)
+    by_key = {item.key: item for item in plan.spaces}
+
+    assert (by_key['anat'].action, by_key['anat'].internal) == ('collect', True)
+    assert by_key['fsnative'].action == 'generate'
+    assert not plan.needs_raw
+
+
+def test_plan_surfaces_goodvoxels(templateflow, caplog):
+    run_inputs = _run_inputs(
+        surfaces=SURFACES,
+        goodvoxels_mask='goodvoxels.nii.gz',
+        preproc={'fsLR:den-32k': {'bold': _pair('bold.func.gii')}},
+    )
+    with caplog.at_level('WARNING', logger='nipype.workflow'):
+        _, by_key = _surface_plan(
+            run_inputs,
+            [FSLR, ('fsnative', {})],
+            ignore_goodvoxels=True,
         )
+
+    assert by_key['fsnative'].goodvoxels_mask is None
+    assert '--ignore goodvoxels has no effect on the surfaces collected' in caplog.text
+
+    # fMRIPrep's records say good voxels was on, but no mask was found
+    caplog.clear()
+    run_inputs = _run_inputs(surfaces=SURFACES, fmriprep_settings={'project_goodvoxels': True})
+    with caplog.at_level('INFO', logger='nipype.workflow'):
+        _surface_plan(run_inputs, [('fsnative', {})])
+
+    assert 'sampled without one' in caplog.text
+
+
+def test_template_sphere_spaces():
+    """TemplateFlow's sphere spaces, from its local index (nothing is downloaded)."""
+    planning._template_sphere_spaces.cache_clear()
+    # Without a desc wins over fsaverage's desc-std
+    assert dict(planning._template_sphere_spaces('fsaverage', None, '164k')) == {None: None}
+    assert dict(planning._template_sphere_spaces('dhcpAsym', '42', '41k')) == {'fsaverage': 'reg'}
+    assert dict(planning._template_sphere_spaces('fsLR', None, '32k')) == {
+        None: None,
+        'fsaverage': None,
+    }
+
+
+def test_topological_errors():
+    surface = planning.SpacePlan('fsnative', {}, 'generate', 'surface', depends_on=('anat',))
+    with pytest.raises(ValueError, match='depends on anat, which is not planned'):
+        RunPlan(spaces=(surface,), processing_key='fsnative').topological()
+
+    first = planning.SpacePlan('anat', {}, 'generate', 'anat', depends_on=('fsnative',))
+    with pytest.raises(ValueError, match='depend on each other'):
+        RunPlan(spaces=(surface, first), processing_key='anat').topological()
 
 
 def test_space_kind():

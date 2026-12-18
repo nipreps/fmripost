@@ -763,6 +763,25 @@ def test_collect_run_surfaces(tmp_path):
     assert inputs.as_dict()['surfaces']['spheres']['fsLR:desc-msmsulc']['L']
 
 
+def test_collect_run_surfaces_anat_series(tmp_path):
+    """With surface spaces, the series surfaces are sampled from is collected too."""
+    func = [
+        *FUNC_MINIMAL,
+        {**RUN, 'space': 'T1w', 'desc': 'preproc', 'suffix': 'bold'},
+        {**RUN, 'space': 'T1w', 'desc': 'brain', 'suffix': 'mask'},
+    ]
+    root = _make(tmp_path, 'surfaces', {'01': {'anat': ANAT + ANAT_SURFACES, 'func': func}})
+
+    # Not without surface spaces
+    assert 'anat' not in collect_run(_raw(), fmriprep_dirs=[root]).preproc
+
+    inputs = collect_run(_raw(), fmriprep_dirs=[root], references=[('fsnative', {})])
+    assert _names(inputs.preproc['anat']) == {
+        'bold': 'sub-01_task-rest_run-1_space-T1w_desc-preproc_bold.nii.gz',
+        'mask': 'sub-01_task-rest_run-1_space-T1w_desc-brain_mask.nii.gz',
+    }
+
+
 def test_collect_run_surface_missing_hemisphere(tmp_path):
     """A surface file found for only one hemisphere is an error, not half a pair."""
     anat = [item for item in ANAT + ANAT_SURFACES if item != ANAT_SURFACES[0]]
