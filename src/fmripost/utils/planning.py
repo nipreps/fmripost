@@ -23,12 +23,13 @@ metadata, and does no I/O. Finding and loading the inputs is the caller's job.
 from __future__ import annotations
 
 import dataclasses
+import functools
 import logging
 import math
 import re
 import warnings
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 from typing import Literal
 
 from fmripost.utils.collect import (
@@ -73,8 +74,14 @@ def override_from(name: str, *, force=None, ignore=None) -> Override:
 ANAT_SPACES = ('T1w', 'anat')
 #: Nonstandard spaces whose target grid is the run's coregistration BOLD reference
 FUNC_SPACES = ('func', 'run', 'bold', 'boldref')
+#: Nonstandard surface spaces: the subject's own cortical surfaces
+SURFACE_SPACES = ('fsnative',)
+
+#: Kinds of output space; each decides the transform chain and target
+SpaceKind = Literal['template', 'anat', 'func', 'surface']
 
 _NSS_COLUMN = re.compile(r'non_steady_state_outlier\d+')
+_DENSITY = re.compile(r'_den-([a-zA-Z0-9]+)_')
 
 
 @dataclasses.dataclass(frozen=True)
@@ -87,8 +94,9 @@ class SpacePlan:
     spec: dict
     #: ``'collect'`` fMRIPrep's outputs, or ``'generate'`` them from the raw BOLD
     action: Literal['collect', 'generate']
-    #: ``'template'``, ``'anat'`` or ``'func'``; decides the transform chain and target grid
-    kind: Literal['template', 'anat', 'func']
+    #: ``'template'``, ``'anat'``, ``'func'`` or ``'surface'``; decides the transform
+    #: chain and target (see :func:`space_kind`)
+    kind: SpaceKind
     #: Planned only because the pipeline needs it (see :mod:`~.processing`);
     #: not written as an output
     internal: bool = False
@@ -125,6 +133,10 @@ def output_entities(space: str, spec: Mapping | None = None) -> dict:
     {'space': 'T1w'}
     >>> output_entities('run')
     {}
+    >>> output_entities('fsaverage', {'den': '10k'})
+    {'space': 'fsaverage', 'den': '10k'}
+    >>> output_entities('fsnative')
+    {'space': 'fsnative'}
 
     """
     spec = dict(spec or {})
@@ -139,7 +151,10 @@ def output_entities(space: str, spec: Mapping | None = None) -> dict:
     if 'cohort' in spec:
         entities['cohort'] = str(spec['cohort'])
 
-    if not is_native_resolution(spec):
+    if kind == 'surface':
+        if 'den' in spec:
+            entities['den'] = str(spec['den'])
+    elif not is_native_resolution(spec):
         entities['res'] = str(spec['res'])
 
     return entities
@@ -175,8 +190,12 @@ class RunPlan:
         return bool(self.generated)
 
 
-def space_kind(space: str, spec: dict | None = None) -> Literal['template', 'anat', 'func']:
+def space_kind(space: str, spec: dict | None = None) -> SpaceKind:
     """Classify an output space by the transform chain it needs.
+
+    Surface spaces are ``fsnative`` and every TemplateFlow template with a registration
+    sphere (niworkflows treats those as 2D). A surface template needs a density
+    (``den``) that TemplateFlow has a sphere for, and takes no resolution (``res``).
 
     Examples
     --------
@@ -188,6 +207,10 @@ def space_kind(space: str, spec: dict | None = None) -> Literal['template', 'ana
     'func'
     >>> space_kind('MNIPediatricAsym', {'cohort': '1'})
     'template'
+    >>> space_kind('fsnative')
+    'surface'
+    >>> space_kind('fsLR', {'den': '32k'})
+    'surface'
 
     """
     if space in ANAT_SPACES:
@@ -196,53 +219,124 @@ def space_kind(space: str, spec: dict | None = None) -> Literal['template', 'ana
     if space in FUNC_SPACES:
         return 'func'
 
+    spec = dict(spec or {})
+    if space in SURFACE_SPACES:
+        if spec:
+            raise ValueError(f'Output space "{space}" takes no modifiers.')
+
+        return 'surface'
+
     from niworkflows.utils.spaces import Reference
 
     # Templates with cohorts only validate with their cohort, so pass the spec
-    if Reference(space, dict(spec or {})).standard:
+    reference = Reference(space, spec)
+    if reference.standard and reference.dim == 2:
+        _check_surface_template(reference.space, reference.spec)
+        return 'surface'
+
+    if reference.standard:
         return 'template'
 
     raise ValueError(
-        f'Output space "{space}" is not supported. '
-        f'Use a TemplateFlow template, {", ".join(ANAT_SPACES + FUNC_SPACES)}.'
+        f'Output space "{space}" is not supported. Use a TemplateFlow template, '
+        f'{", ".join(ANAT_SPACES + FUNC_SPACES + SURFACE_SPACES)}.'
     )
 
 
-def get_output_spaces(spaces) -> list[tuple[str, dict]]:
+def _check_surface_template(space: str, spec: Mapping) -> None:
+    """Check that a surface template's density exists, and that it has no resolution."""
+    if 'res' in spec:
+        raise ValueError(
+            f'Surface space "{space}" takes a density (den), not a resolution (res): '
+            f'remove "res-{spec["res"]}".'
+        )
+
+    cohort = spec.get('cohort')
+    densities = _surface_densities(space, None if cohort is None else str(cohort))
+    in_template = f'{space}' if cohort is None else f'{space} cohort {cohort}'
+    if 'den' not in spec:
+        raise ValueError(
+            f'Surface space "{space}" needs a density, e.g., "{space}:den-{densities[0]}". '
+            f'TemplateFlow has these densities for {in_template}: {", ".join(densities)}.'
+        )
+
+    if str(spec['den']) not in densities:
+        raise ValueError(
+            f'TemplateFlow has no sphere of {in_template} with density "{spec["den"]}". '
+            f'Its densities are: {", ".join(densities)}.'
+        )
+
+
+@functools.lru_cache
+def _surface_densities(template: str, cohort: str | None) -> tuple[str, ...]:
+    """List the densities of a TemplateFlow template's spheres, without downloading them."""
+    from templateflow import api
+
+    query = {} if cohort is None else {'cohort': cohort}
+    files = api.ls(template, suffix='sphere', extension='.surf.gii', **query)
+    found = {match.group(1) for path in files if (match := _DENSITY.search(Path(path).name))}
+    # Numerically, e.g., 3k < 10k < 164k
+    return tuple(sorted(found, key=lambda density: (len(density), density)))
+
+
+def get_output_spaces(spaces, *, allow_surfaces: bool = False) -> list[tuple[str, dict]]:
     """Return the output spaces the user requested, as ``(space, spec)`` pairs.
 
-    Only volumetric spaces are supported. Aliases whose outputs would have the same file
-    names (``T1w`` and ``anat``, ``func`` and ``run``, a template without a resolution
-    and with ``res-native``) are requested once, as first given.
+    Aliases whose outputs would have the same file names (``T1w`` and ``anat``, ``func``
+    and ``run``, a template without a resolution and with ``res-native``,
+    ``fsaverage5`` and ``fsaverage:den-10k``) are requested once, as first given.
+
+    niworkflows' ``--output-spaces`` parser adds ``res-native`` to every template whose
+    name doesn't start with ``fs``, surface templates such as ``onavg`` included. That
+    ``res-native`` is dropped from surface spaces. Since it can't be told apart from one
+    the user wrote, both are dropped; any other resolution on a surface space is an error.
 
     Parameters
     ----------
     spaces : :obj:`~niworkflows.utils.spaces.SpatialReferences`
         The spatial references of the configuration, checkpointed after parsing the
         user's ``--output-spaces``.
+    allow_surfaces
+        Accept surface spaces (see :func:`space_kind`). They are always checked, but
+        unless allowed, requesting one is an error: collecting and generating surface
+        outputs is not implemented yet.
+
+    Raises
+    ------
+    ValueError
+        If a space is not supported, a surface space has a resolution or lacks a
+        density TemplateFlow has, or a surface space is requested and not allowed.
 
     """
     references = spaces.cached.references if spaces.is_cached() else spaces.references
-    surfaces = [str(ref) for ref in references if ref.dim != 3]
-    if surfaces:
+    parsed = []
+    for ref in references:
+        spec = dict(ref.spec)
+        if ref.dim == 2 and str(spec.get('res')) == 'native':
+            del spec['res']
+
+        parsed.append((ref.space, spec, str(ref), space_kind(ref.space, spec)))
+
+    surfaces = [name for _, _, name, kind in parsed if kind == 'surface']
+    if surfaces and not allow_surfaces:
         raise ValueError(
-            f'Surface and CIFTI output spaces are not supported: {", ".join(surfaces)}. '
+            f'Surface output spaces are not supported yet: {", ".join(surfaces)}. '
             "Use --cifti-output for fMRIPrep's CIFTI dense time series."
         )
 
     requested = {}
-    for ref in references:
-        entities = tuple(sorted(output_entities(ref.space, ref.spec).items()))
+    for space, spec, name, _ in parsed:
+        entities = tuple(sorted(output_entities(space, spec).items()))
         if entities in requested:
             LOGGER.warning(
-                f'Output space {ref} writes the same files as {requested[entities]}; '
+                f'Output space {name} writes the same files as {requested[entities][2]}; '
                 'it is requested once.'
             )
             continue
 
-        requested[entities] = ref
+        requested[entities] = (space, spec, name)
 
-    return [(ref.space, dict(ref.spec)) for ref in requested.values()]
+    return [(space, spec) for space, spec, _ in requested.values()]
 
 
 def plan_run(
@@ -314,6 +408,10 @@ def plan_run(
         if key not in requested:
             requested[key] = (space, spec)
             internal.add(key)
+
+    surfaces = [key for key, reference in requested.items() if space_kind(*reference) == 'surface']
+    if surfaces:
+        raise ValueError(f'Surface output spaces cannot be planned yet: {", ".join(surfaces)}.')
 
     plans = []
     failures = []
