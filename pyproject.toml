@@ -23,7 +23,10 @@ dependencies = [
   "acres",
   "msgspec >= 0.19",
   "nibabel >= 5.3",
-  "nipost[bids] >= 0.4",
+  # TEMPORARY: the head of nipreps/nipost#22 (find_transform_chain), until it is in a
+  # nipost release; then restore "nipost[bids] >= <that release>". PyPI rejects direct
+  # references, so fmripost can't be released while this pin is here.
+  "nipost[bids] @ git+https://github.com/nipreps/nipost.git@54bbbd64a6ac2c97c0681a4e6d75921f4b22a10a",
   "nipype >= 1.12.0",
   "nireports >= 26.1.0",
   "nitransforms >= 25.0.1",
@@ -58,6 +61,10 @@ test = [
   "sdcflows >= 2.18.0",
   "toml >= 0.10",
 ]
+
+[tool.hatch.metadata]
+# For the temporary nipost git pin in dependencies
+allow-direct-references = true
 
 [tool.hatch.version]
 source = "vcs"
