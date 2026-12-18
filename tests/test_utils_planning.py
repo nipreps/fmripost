@@ -346,11 +346,67 @@ def test_plan_unsupported_space():
         plan_run(_run_inputs(), [('T2w', {})], has_raw_bold=True)
 
 
+def test_plan_refuses_surface_spaces():
+    with pytest.raises(ValueError, match='cannot be planned yet: fsLR:den-32k, fsnative'):
+        plan_run(
+            _run_inputs(),
+            [MNI6, ('fsLR', {'den': '32k'}), ('fsnative', {})],
+            has_raw_bold=True,
+        )
+
+
 def test_space_kind():
     assert space_kind('MNI152NLin2009cAsym') == 'template'
     assert space_kind('T1w') == 'anat'
     assert space_kind('boldref') == 'func'
     assert space_kind('MNIPediatricAsym', {'res': '2', 'cohort': '1'}) == 'template'
+
+
+@pytest.mark.parametrize(
+    ('space', 'spec'),
+    [
+        ('fsnative', {}),
+        ('fsaverage', {'den': '10k'}),
+        ('fsaverage', {'den': '164k'}),
+        ('fsLR', {'den': '32k'}),
+        ('onavg', {'den': '10k'}),
+        ('dhcpAsym', {'cohort': '40', 'den': '32k'}),
+    ],
+)
+def test_space_kind_surface(space, spec):
+    assert space_kind(space, spec) == 'surface'
+
+
+@pytest.mark.parametrize(
+    ('space', 'spec', 'message'),
+    [
+        ('fsLR', {}, r'needs a density, e\.g\., "fsLR:den-32k".*32k, 59k, 164k'),
+        ('onavg', {'den': '32k'}, 'no sphere of onavg with density "32k"'),
+        ('onavg', {'den': '10k', 'res': '2'}, 'not a resolution'),
+        ('dhcpAsym', {'cohort': '40', 'den': '41k'}, 'no sphere of dhcpAsym cohort 40'),
+        ('dhcpAsym', {'den': '32k'}, 'not fully defined'),
+        ('fsnative', {'den': '10k'}, 'takes no modifiers'),
+    ],
+)
+def test_space_kind_bad_surface(space, spec, message):
+    with pytest.raises(ValueError, match=message):
+        space_kind(space, spec)
+
+
+@pytest.mark.parametrize(
+    ('space', 'spec', 'expected'),
+    [
+        ('fsnative', {}, {'space': 'fsnative'}),
+        ('fsLR', {'den': '32k'}, {'space': 'fsLR', 'den': '32k'}),
+        (
+            'dhcpAsym',
+            {'cohort': '40', 'den': '32k'},
+            {'space': 'dhcpAsym', 'cohort': '40', 'den': '32k'},
+        ),
+    ],
+)
+def test_output_entities_surface(space, spec, expected):
+    assert planning.output_entities(space, spec) == expected
 
 
 def test_run_plan_is_frozen():
@@ -1109,5 +1165,62 @@ def test_get_output_spaces():
     empty.checkpoint()
     assert get_output_spaces(empty) == []
 
-    with pytest.raises(ValueError, match='fsaverage'):
+    with pytest.raises(ValueError, match='not supported yet: fsaverage'):
         get_output_spaces(_references('MNI152NLin6Asym:res-2', 'fsaverage:den-10k'))
+
+
+def _parsed(*values):
+    """Parse ``--output-spaces`` as the tools do, with niworkflows' action."""
+    from argparse import ArgumentParser
+
+    from niworkflows.utils.spaces import OutputReferencesAction
+
+    parser = ArgumentParser()
+    parser.add_argument('--output-spaces', nargs='*', action=OutputReferencesAction)
+    return parser.parse_args(['--output-spaces', *values]).output_spaces
+
+
+def test_get_output_spaces_surfaces():
+    from fmripost.utils.planning import get_output_spaces
+
+    spaces = _parsed('MNI152NLin6Asym:res-2', 'fsnative', 'fsaverage5', 'fsLR:den-32k')
+    assert get_output_spaces(spaces, allow_surfaces=True) == [
+        ('MNI152NLin6Asym', {'res': '2'}),
+        ('fsnative', {}),
+        ('fsaverage', {'den': '10k'}),
+        ('fsLR', {'den': '32k'}),
+    ]
+
+    # fsaverage5 and fsaverage:den-10k write the same files
+    assert get_output_spaces(_parsed('fsaverage5', 'fsaverage:den-10k'), allow_surfaces=True) == [
+        ('fsaverage', {'den': '10k'}),
+    ]
+
+
+def test_get_output_spaces_duplicates(caplog):
+    from fmripost.utils.planning import get_output_spaces
+
+    assert get_output_spaces(_parsed('T1w', 'anat')) == [('T1w', {})]
+    assert 'anat writes the same files as T1w' in caplog.text
+
+
+def test_get_output_spaces_drops_added_resolution():
+    """niworkflows adds res-native to surface templates not named fs*; it is dropped."""
+    from fmripost.utils.planning import get_output_spaces
+
+    added = _parsed('onavg:den-10k')
+    assert added.references[0].spec == {'den': '10k', 'res': 'native'}
+    expected = [('onavg', {'den': '10k'})]
+    assert get_output_spaces(added, allow_surfaces=True) == expected
+    assert get_output_spaces(_parsed('onavg:den-10k:res-native'), allow_surfaces=True) == expected
+
+    with pytest.raises(ValueError, match='not a resolution'):
+        get_output_spaces(_parsed('onavg:den-10k:res-2'), allow_surfaces=True)
+
+
+def test_get_output_spaces_checks_surfaces_when_not_allowed():
+    """A bad surface space gets its own error, not only "not supported yet"."""
+    from fmripost.utils.planning import get_output_spaces
+
+    with pytest.raises(ValueError, match='needs a density'):
+        get_output_spaces(_parsed('fsLR'))
