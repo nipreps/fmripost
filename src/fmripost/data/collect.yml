@@ -44,6 +44,16 @@ func:
           desc: brain
           suffix: mask
           extension: [.nii.gz, .nii]
+    # fMRIPrep's good-voxels mask (--project-goodvoxels, with surface or CIFTI
+    # outputs), in the anatomical reference's space. fMRIPrep writes it without an
+    # echo entity, and always as space-T1w.
+    goodvoxels_mask:
+      entities:
+        - datatype: func
+          space: T1w
+          desc: goodvoxels
+          suffix: mask
+          extension: [.nii.gz, .nii]
     # Sidecars of every preprocessed BOLD series of the run, in any space,
     # which record whether fMRIPrep applied slice-timing correction. The single echoes
     # of a multi-echo run (--me-output-echos) are not collected here.
@@ -67,26 +77,6 @@ anat_extra:
           desc: aseg
           suffix: dseg
           extension: [.nii.gz, .nii]
-
-# Anatomical-to-template transforms, and back. nipost's bundled "anat" spec only
-# matches from-T1w, while fMRIPrep may also write from-anat or from-T2w.
-anat_transforms:
-  per: space
-  queries:
-    forward:
-      entities:
-        - datatype: anat
-          from: [anat, T1w, T2w]
-          to: "{space}"
-          mode: image
-          suffix: xfm
-    reverse:
-      entities:
-        - datatype: anat
-          from: "{space}"
-          to: [anat, T1w, T2w]
-          mode: image
-          suffix: xfm
 
 # Preprocessed BOLD and its brain mask in one output space.
 # Collected once per complete reference, since each binds its own space,

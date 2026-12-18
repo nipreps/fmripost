@@ -50,6 +50,16 @@ HEMISPHERES = ('L', 'R')
 
 _DENSITY = re.compile(r'_den-([a-zA-Z0-9]+)_')
 
+#: Labels fMRIPrep gives its anatomical reference in transform names
+ANAT_LABELS = ('anat', 'T1w', 'T2w')
+
+#: fMRIPrep ``workflow`` settings collected into ``RunInputs.fmriprep_settings``
+FMRIPREP_SETTINGS = ('run_msmsulc', 'project_goodvoxels')
+
+# BIDS labels are alphanumeric; '+' joins a template and its cohort (MNIInfant+2)
+_FROM = re.compile(r'(?:^|_)from-([A-Za-z0-9+]+)_')
+_TO = re.compile(r'(?:^|_)to-([A-Za-z0-9+]+)_')
+
 
 @dataclasses.dataclass(frozen=True)
 class RunInputs:
@@ -84,7 +94,13 @@ class RunInputs:
     #: Preprocessed BOLD and mask per output reference (see :func:`reference_key`).
     #: For a surface space, only ``bold``, as a ``{'L': path, 'R': path}`` pair.
     preproc: dict = dataclasses.field(default_factory=dict)
-    #: Anatomical-to-template transforms, keyed by template (cohort-sanitized)
+    #: Every image-mode transform among fMRIPrep's anatomical derivatives, in either
+    #: direction (e.g., ``from-T1w_to-MNI152NLin6Asym``, ``from-fsnative_to-T1w``),
+    #: for :func:`nipost.find_transform_chain`. Sorted by file name.
+    anat_xfms: tuple[str, ...] = ()
+    #: Anatomical-to-template transforms of the requested templates, keyed by
+    #: template (cohort-sanitized): the files of ``anat_xfms`` from ``anat``, ``T1w``
+    #: or ``T2w`` to the template. Kept until every planner searches ``anat_xfms``.
     anat2std: dict = dataclasses.field(default_factory=dict)
     #: Template-to-anatomical transforms, keyed as ``anat2std``
     std2anat: dict = dataclasses.field(default_factory=dict)
@@ -102,6 +118,71 @@ class RunInputs:
     #: - ``resampled_surfaces``: surfaces on a template's vertices, keyed as
     #:   ``fsLR:den-32k``, then by surface (``white``, ``pial``, ``midthickness``)
     surfaces: dict = dataclasses.field(default_factory=dict)
+    #: fMRIPrep's good-voxels mask (``space-T1w_desc-goodvoxels_mask``), written with
+    #: ``--project-goodvoxels`` when the run had surface or CIFTI outputs
+    goodvoxels_mask: str | None = None
+    #: fMRIPrep's surface settings, as its configurations of the run agree on them,
+    #: collected with the surfaces or a CIFTI density (see :data:`FMRIPREP_SETTINGS`).
+    #: A setting is ``None`` when no configuration records it.
+    fmriprep_settings: dict = dataclasses.field(default_factory=dict)
+
+    @property
+    def coreg_source(self) -> str | None:
+        """The ``from`` entity of the first coregistration transform (``run``, ``boldref``).
+
+        Examples
+        --------
+        >>> RunInputs(
+        ...     bold_file='bold.nii.gz',
+        ...     entities={},
+        ...     coreg_chain=(
+        ...         'sub-01_from-run_to-session_mode-image_xfm.txt',
+        ...         'sub-01_from-session_to-T1w_mode-image_xfm.txt',
+        ...     ),
+        ... ).coreg_source
+        'run'
+
+        """
+        return _transform_spaces(self.coreg_chain[0])[0] if self.coreg_chain else None
+
+    @property
+    def coreg_target(self) -> str | None:
+        """The ``to`` entity of the last coregistration transform (``anat``, ``T1w``, ``T2w``).
+
+        Examples
+        --------
+        >>> RunInputs(
+        ...     bold_file='bold.nii.gz',
+        ...     entities={},
+        ...     coreg_chain=('sub-01_from-boldref_to-T1w_mode-image_desc-coreg_xfm.txt',),
+        ... ).coreg_target
+        'T1w'
+        >>> RunInputs(bold_file='bold.nii.gz', entities={}).coreg_target is None
+        True
+
+        """
+        return _transform_spaces(self.coreg_chain[-1])[1] if self.coreg_chain else None
+
+    @property
+    def anat_ref(self) -> str | None:
+        """The space of fMRIPrep's anatomical reference: ``T1w``, ``T2w`` or ``None``.
+
+        ``T1w`` when ``t1w_preproc`` was collected, otherwise ``T2w`` when ``t2w_preproc``
+        was (fMRIPrep run on T2w-only data). The cortical surfaces are in this space.
+
+        Examples
+        --------
+        >>> RunInputs(bold_file='bold.nii.gz', entities={}, anat={'t2w_preproc': 'x'}).anat_ref
+        'T2w'
+
+        """
+        if self.anat.get('t1w_preproc'):
+            return 'T1w'
+
+        if self.anat.get('t2w_preproc'):
+            return 'T2w'
+
+        return None
 
     def as_dict(self) -> dict:
         """Return a JSON-compatible dictionary (tuples become lists), for logging."""
@@ -380,10 +461,12 @@ def collect_run(
     references
         Output references as ``(space, spec)`` pairs. When any is a surface space
         (``fsnative``, or a TemplateFlow template with a sphere and a ``den``),
-        fMRIPrep's cortical surfaces and spheres are collected too.
+        fMRIPrep's cortical surfaces and spheres are collected too, and its surface
+        settings are read from its configurations (``fmriprep_settings``).
     cifti_density
         Grayordinate density (``91k`` or ``170k``) of the CIFTI dense time series to
-        collect; ``None`` collects none.
+        collect; ``None`` collects none. With a density, fMRIPrep's surface settings
+        are read too.
     filters
         BIDS filters; only run-identifying entities are applied.
     anat_extra
@@ -395,8 +478,10 @@ def collect_run(
     ValueError
         If a query matches more than one file, more than one fieldmap applies
         to the run, more than one coregistration chain is present, two
-        datasets provide different files for the same item, or a surface file
-        is found for only one hemisphere.
+        datasets provide different files for the same item, a surface file
+        is found for only one hemisphere, two transforms link the same two spaces
+        in the same direction, or fMRIPrep's configurations disagree on a surface
+        setting.
     """
     entities = run_entities(bold_file, filters)
     references = _unique_references([processing_space, *required_references, *references])
@@ -414,7 +499,24 @@ def collect_run(
         )
         merged = _merge(merged, found, fmriprep_dir)
 
+    if with_surfaces or cifti_density:
+        merged['fmriprep_settings'] = _fmriprep_settings(fmriprep_dirs, entities)
+
     return RunInputs(bold_file=str(bold_file), entities=entities, **merged)
+
+
+def _fmriprep_settings(fmriprep_dirs: Sequence[Path], entities: dict) -> dict:
+    """Read :data:`FMRIPREP_SETTINGS` from the fMRIPrep configurations of a run.
+
+    Raises if the configurations disagree on a setting (see
+    :func:`~fmripost.utils.planning.agreed_setting`).
+    """
+    # Imported here: fmriprep_records imports planning, which imports this module
+    from fmripost.utils.fmriprep_records import find_fmriprep_configs
+    from fmripost.utils.planning import agreed_setting
+
+    configs = find_fmriprep_configs(fmriprep_dirs, entities)
+    return {key: agreed_setting(configs, 'workflow', key) for key in FMRIPREP_SETTINGS}
 
 
 def _unique_references(references: Iterable[tuple[str, dict]]) -> list[tuple[str, dict]]:
@@ -493,6 +595,9 @@ def _collect_one(
 
     if 'bold_mask' in extra:
         out['bold_mask'] = extra['bold_mask']
+
+    if 'goodvoxels_mask' in extra:
+        out['goodvoxels_mask'] = extra['goodvoxels_mask']
 
     if 'preproc_sidecars' in extra:
         out['preproc_sidecars'] = tuple(extra['preproc_sidecars'])
@@ -907,7 +1012,7 @@ def _query_anat(
 ) -> dict:
     spec = {
         'images': _nipost_spec('anat')['images'],
-        'anat_transforms': _pipeline_spec()['anat_transforms'],
+        'all_transforms': _nipost_spec('anat')['all_transforms'],
     }
     if anat_extra:
         spec['anat_extra'] = _pipeline_spec()['anat_extra']
@@ -915,38 +1020,92 @@ def _query_anat(
     if with_surfaces:
         spec['surfaces'] = _pipeline_spec()['surfaces']
 
-    anat = collect_derivatives(
-        fmriprep_dir,
-        spec=spec,
-        entities=entities,
-        params={'space': templates},
-    )
+    anat = collect_derivatives(fmriprep_dir, spec=spec, entities=entities)
     out = {}
     images = {**anat['images'], **anat.get('anat_extra', {})}
     if images:
         out['anat'] = images
 
-    anat2std = {
-        template: found['forward']
-        for template, found in anat['anat_transforms'].items()
-        if 'forward' in found
-    }
-    if anat2std:
-        out['anat2std'] = anat2std
+    xfms = _by_name(anat['all_transforms'].get('image', []))
+    if xfms:
+        out['anat_xfms'] = xfms
 
-    std2anat = {
-        template: found['reverse']
-        for template, found in anat['anat_transforms'].items()
-        if 'reverse' in found
-    }
-    if std2anat:
-        out['std2anat'] = std2anat
+    links = _transform_links(xfms, fmriprep_dir)
+    for key, forward in (('anat2std', True), ('std2anat', False)):
+        if found := _template_transforms(links, templates, fmriprep_dir, forward=forward):
+            out[key] = found
 
     surfaces = _surface_files(anat.get('surfaces', {}))
     if surfaces:
         out['surfaces'] = surfaces
 
     return out
+
+
+def _by_name(paths: Iterable[str]) -> tuple[str, ...]:
+    """Sort files by name, then by path."""
+    return tuple(sorted(paths, key=lambda path: (Path(path).name, path)))
+
+
+def _transform_spaces(path: str) -> tuple[str | None, str | None]:
+    """Return the ``from`` and ``to`` entities of a transform file name.
+
+    Examples
+    --------
+    >>> _transform_spaces('/d/sub-01_from-T1w_to-MNIInfant+2_mode-image_xfm.h5')
+    ('T1w', 'MNIInfant+2')
+    >>> _transform_spaces('/d/sub-01_desc-preproc_T1w.nii.gz')
+    (None, None)
+
+    """
+    name = Path(path).name
+    frm, to = _FROM.search(name), _TO.search(name)
+    return (frm.group(1) if frm else None), (to.group(1) if to else None)
+
+
+def _transform_links(xfms: Iterable[str], where: Path | str) -> dict[tuple[str, str], str]:
+    """Key transform files by their ``(from, to)`` spaces.
+
+    Two files for the same link (e.g., session- and subject-level, or ``.h5`` and
+    ``.txt``) are an error, as they are for :func:`nipost.find_transform_chain`.
+    Files whose names have no ``from`` or ``to`` are skipped.
+    """
+    links: dict[tuple[str, str], str] = {}
+    for path in xfms:
+        frm, to = _transform_spaces(path)
+        if frm is None or to is None:
+            continue
+
+        if (frm, to) in links and links[frm, to] != path:
+            raise ValueError(
+                f'More than one transform from {frm} to {to} in {where}: {links[frm, to]}, {path}'
+            )
+        links[frm, to] = path
+    return links
+
+
+def _template_transforms(
+    links: dict[tuple[str, str], str],
+    templates: Iterable[str],
+    fmriprep_dir: Path,
+    *,
+    forward: bool,
+) -> dict[str, str]:
+    """Select the direct transforms between the anatomical reference and each template."""
+    found = {}
+    for template in templates:
+        ends = [(label, template) if forward else (template, label) for label in ANAT_LABELS]
+        matches = [links[end] for end in ends if end in links]
+        if len(matches) > 1:
+            raise ValueError(
+                f'More than one transform between the anatomical reference and {template} '
+                f'in {fmriprep_dir}: {matches}'
+            )
+
+        if matches:
+            found[template] = matches[0]
+
+    return found
 
 
 def _sessions(fmriprep_dir: Path, subject: str) -> list[str]:
@@ -973,6 +1132,18 @@ def _merge(merged: dict, found: dict, fmriprep_dir: Path) -> dict:
 
         if key == 'preproc_sidecars':
             out[key] = tuple(dict.fromkeys([*out[key], *value]))
+            continue
+
+        if key == 'anat_xfms':
+            # Combined, but two datasets' files for the same link conflict
+            combined = _transform_links(out[key], 'earlier datasets')
+            for link, path in _transform_links(value, fmriprep_dir).items():
+                if link in combined and combined[link] != path:
+                    raise ValueError(
+                        f'Conflicting derivatives for {key}: {combined[link]} and {path} '
+                        f'(from {fmriprep_dir})'
+                    )
+            out[key] = _by_name({*out[key], *value})
             continue
 
         if key == 'surfaces':
