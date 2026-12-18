@@ -5,6 +5,7 @@ import logging
 from types import SimpleNamespace
 
 import pytest
+from nipype.interfaces.base import isdefined
 
 from fmripost.utils.planning import RunPlan, SpacePlan
 from fmripost.workflows.runs import (
@@ -25,16 +26,20 @@ def test_warn_or_raise_warns(caplog):
     assert 'Something is off' in caplog.text
 
 
-def test_surface_plans_not_built_yet():
-    """Surface plans are planned, but nothing builds them yet."""
+def test_collected_surface_buffers(tmp_path):
+    """Collected surfaces and CIFTI files fill their own buffers' fields."""
+    from niworkflows.engine.workflows import LiterateWorkflow as Workflow
+
     bold = {'L': 'hemi-L_bold.func.gii', 'R': 'hemi-R_bold.func.gii'}
     surface = SpacePlan('fsLR', {'den': '32k'}, 'collect', 'surface', bold=bold)
     assert space_sources(surface, bold_file='bold.nii.gz', run_inputs=None) == list(bold.values())
 
     assert surface.entities == {'space': 'fsLR', 'den': '32k'}
 
-    cifti = SpacePlan('fsLR', {'den': '91k'}, 'collect', 'cifti', bold='bold.dtseries.nii')
-    assert space_sources(cifti, bold_file='bold.nii.gz', run_inputs=None) == ['bold.dtseries.nii']
+    cifti_file = tmp_path / 'space-fsLR_den-91k_bold.dtseries.nii'
+    (tmp_path / 'space-fsLR_den-91k_bold.json').write_text('{}')
+    cifti = SpacePlan('fsLR', {'den': '91k'}, 'collect', 'cifti', bold=str(cifti_file))
+    assert space_sources(cifti, bold_file='bold.nii.gz', run_inputs=None) == [str(cifti_file)]
 
     volume = SpacePlan('T1w', {}, 'collect', 'anat', bold='bold.nii.gz', mask='mask.nii.gz')
     assert space_sources(volume, bold_file='raw.nii.gz', run_inputs=None) == [
@@ -42,17 +47,40 @@ def test_surface_plans_not_built_yet():
         'mask.nii.gz',
     ]
 
-    plan = RunPlan(spaces=(surface, cifti), processing_key='fsLR:den-32k')
-    with pytest.raises(NotImplementedError, match='not built yet: fsLR:den-32k, fsLR:den-91k'):
-        init_space_buffers(
-            None,
-            plan=plan,
-            bold_file='bold.nii.gz',
-            metadata={},
-            run_inputs=None,
-            fmriprep_dirs=[],
-            omp_nthreads=1,
-        )
+    workflow = Workflow(name='wf')
+    workflow.__desc__ = ''
+    plan = RunPlan(spaces=(volume, surface, cifti), processing_key='T1w')
+    buffers, generation = init_space_buffers(
+        workflow,
+        plan=plan,
+        bold_file='bold.nii.gz',
+        metadata={},
+        run_inputs=None,
+        fmriprep_dirs=[],
+        omp_nthreads=1,
+    )
+    assert generation is None
+    assert buffers['fsLR:den-32k'].inputs.bold_gifti == list(bold.values())
+    assert buffers['fsLR:den-91k'].inputs.bold_cifti == str(cifti_file)
+    sidecar = tmp_path / 'space-fsLR_den-91k_bold.json'
+    assert buffers['fsLR:den-91k'].inputs.cifti_metadata == str(sidecar)
+    assert buffers['T1w'].inputs.bold == 'bold.nii.gz'
+    assert 'collected from *fMRIPrep* in T1w, fsLR:den-32k, fsLR:den-91k' in workflow.__desc__
+
+    # Without a sidecar, the CIFTI file has no metadata
+    sidecar.unlink()
+    workflow = Workflow(name='wf')
+    workflow.__desc__ = ''
+    buffers, _ = init_space_buffers(
+        workflow,
+        plan=RunPlan(spaces=(cifti,), processing_key='fsLR:den-91k'),
+        bold_file='bold.nii.gz',
+        metadata={},
+        run_inputs=None,
+        fmriprep_dirs=[],
+        omp_nthreads=1,
+    )
+    assert not isdefined(buffers['fsLR:den-91k'].inputs.cifti_metadata)
 
 
 def test_warn_or_raise_raises():

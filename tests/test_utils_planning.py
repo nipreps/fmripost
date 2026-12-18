@@ -762,6 +762,8 @@ def test_plan_cifti_generated(templateflow, cifti_files, force_resample):
     ordered = [space.key for space in plan.topological()]
     assert ordered.index('anat') < ordered.index('fsLR:den-32k') < ordered.index('fsLR:den-91k')
     assert ordered[-1] == 'fsLR:den-91k'
+    # The volume source is resampled on the atlas's grid
+    assert by_key['MNI152NLin6Asym:res-2'].target_image == 'dseg.nii.gz'
 
 
 def test_plan_cifti_from_collected_sources(cifti_files):
@@ -782,6 +784,8 @@ def test_plan_cifti_from_collected_sources(cifti_files):
 
     assert by_key['fsLR:den-170k'].depends_on == ('fsLR:den-59k', 'MNI152NLin6Asym:res-6')
     assert by_key['fsLR:den-59k'].action == 'collect'
+    # A collected volume source keeps its own grid
+    assert by_key['MNI152NLin6Asym:res-6'].target_image is None
     assert 'anat' not in by_key
     assert not plan.needs_raw
 

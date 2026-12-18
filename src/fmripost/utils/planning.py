@@ -152,6 +152,9 @@ class SpacePlan:
     #: fMRIPrep's good-voxels mask, for a generated surface, unless there is none or
     #: ``--ignore goodvoxels`` was given
     goodvoxels_mask: str | None = None
+    #: An image whose grid a generated volume is resampled to, instead of the
+    #: template's: the HCP atlas, for the MNI152NLin6Asym series of a generated CIFTI
+    target_image: str | None = None
 
     @property
     def key(self) -> str:
@@ -707,6 +710,7 @@ def plan_run(
             failures[cifti_key] = missing
         else:
             plans[cifti_key] = plan
+            _target_cifti_atlas(plans, plan)
 
     if failures:
         reason = (
@@ -764,6 +768,18 @@ def _plan_cifti(
         template_files=files,
     )
     return plan, []
+
+
+def _target_cifti_atlas(plans: dict[str, SpacePlan], cifti: SpacePlan) -> None:
+    """Resample a generated CIFTI's volume source on the grid of its atlas (4.2).
+
+    ``GenerateCifti`` only resamples a volume whose shape differs from the atlas's, so
+    the series must be on the atlas's own grid.
+    """
+    for key in cifti.depends_on:
+        source = plans.get(key)
+        if source is not None and source.kind == 'template' and source.action == 'generate':
+            plans[key] = dataclasses.replace(source, target_image=cifti.template_files['dseg'])
 
 
 def _fetch_cifti_files(density: str) -> dict:

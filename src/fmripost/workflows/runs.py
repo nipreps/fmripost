@@ -129,17 +129,23 @@ def init_space_buffers(
     ignore: Iterable[str] = (),
     slice_time_ref: float = 0.5,
 ):
-    """Add one buffer per planned space, holding its BOLD series and brain mask.
+    """Add one buffer per planned space, holding its BOLD series.
 
-    Collected spaces get fMRIPrep's files. Generated spaces share one validated,
-    slice-timing corrected series, resampled into each space in one step. ``layout``,
-    ``force``, ``ignore`` and ``slice_time_ref`` are passed to
-    :func:`resolve_generation`.
+    Collected spaces get fMRIPrep's files. Generated volumes share one validated,
+    slice-timing corrected series, resampled into each space in one step. Generated
+    surfaces are sampled from the series in the anatomical reference, and a generated
+    CIFTI file combines fsLR and MNI152NLin6Asym series (see
+    :mod:`fmripost.workflows.surfaces`). ``layout``, ``force``, ``ignore`` and
+    ``slice_time_ref`` are passed to :func:`resolve_generation`.
 
     Returns
     -------
     buffers
-        ``IdentityInterface`` nodes with ``bold`` and ``bold_mask``, keyed by space key.
+        ``IdentityInterface`` nodes keyed by space key. A volume's has ``bold`` and
+        ``bold_mask``; a surface's has ``bold_gifti`` (L and R); a CIFTI file's has
+        ``bold_cifti`` and ``cifti_metadata``. An internal surface plan that only a
+        generated CIFTI file needs has a buffer that nothing fills: the CIFTI file
+        samples fsLR itself, as fMRIPrep does.
     generation
         How fMRIPrep's processing was replayed for the spaces generated from the raw
         data, or ``None`` if none was: every space was collected, or made from
@@ -149,35 +155,97 @@ def init_space_buffers(
     """
     from nipype.interfaces import utility as niu
 
-    from fmripost.workflows.resampling import init_bold_minimal_wf
-
-    unbuilt = [space.key for space in plan.spaces if space.kind in ('surface', 'cifti')]
-    if unbuilt:
-        raise NotImplementedError(
-            f'Surface and CIFTI outputs can be planned but not built yet: {", ".join(unbuilt)}.'
-        )
-
     buffers = {}
     for space_plan in plan.spaces:
         buffers[space_plan.key] = pe.Node(
-            niu.IdentityInterface(fields=['bold', 'bold_mask']),
+            niu.IdentityInterface(fields=_BUFFER_FIELDS[_buffer_kind(space_plan)]),
             name=f'buffer_{space_slug(space_plan)}',
         )
 
     collected = [space_plan for space_plan in plan.spaces if space_plan.action == 'collect']
     for space_plan in collected:
-        buffers[space_plan.key].inputs.bold = space_plan.bold
-        buffers[space_plan.key].inputs.bold_mask = space_plan.mask
+        _fill_collected(buffers[space_plan.key], space_plan)
 
     if collected:
         workflow.__desc__ += (
-            'Preprocessed BOLD series and brain masks were collected from *fMRIPrep* in '
+            'Preprocessed BOLD series were collected from *fMRIPrep* in '
             f'{", ".join(space_plan.key for space_plan in collected)}.\n'
         )
 
-    single = [space_plan for space_plan in plan.generated if space_plan.source == 'single']
-    from_echoes = [space_plan for space_plan in plan.generated if space_plan.source == 'echoes']
-    from_boldref = [space_plan for space_plan in plan.generated if space_plan.source == 'boldref']
+    generation = _connect_volume_spaces(
+        workflow,
+        plans=[space for space in plan.generated if _buffer_kind(space) == 'volume'],
+        buffers=buffers,
+        bold_file=bold_file,
+        metadata=metadata,
+        run_inputs=run_inputs,
+        fmriprep_dirs=fmriprep_dirs,
+        omp_nthreads=omp_nthreads,
+        layout=layout,
+        force=force,
+        ignore=ignore,
+        slice_time_ref=slice_time_ref,
+    )
+    _connect_surface_spaces(
+        workflow,
+        run_plan=plan,
+        buffers=buffers,
+        bold_file=bold_file,
+        metadata=metadata,
+        run_inputs=run_inputs,
+        omp_nthreads=omp_nthreads,
+    )
+    return buffers, generation
+
+
+#: The fields of each kind of buffer
+_BUFFER_FIELDS = {
+    'volume': ['bold', 'bold_mask'],
+    'surface': ['bold_gifti'],
+    'cifti': ['bold_cifti', 'cifti_metadata'],
+}
+
+
+def _buffer_kind(space_plan) -> str:
+    return space_plan.kind if space_plan.kind in ('surface', 'cifti') else 'volume'
+
+
+def _fill_collected(buffer, space_plan) -> None:
+    """Set a buffer's fields to fMRIPrep's files of a collected space."""
+    kind = _buffer_kind(space_plan)
+    if kind == 'surface':
+        buffer.inputs.bold_gifti = [space_plan.bold['L'], space_plan.bold['R']]
+    elif kind == 'cifti':
+        buffer.inputs.bold_cifti = space_plan.bold
+        sidecar = Path(str(space_plan.bold).replace('.dtseries.nii', '.json'))
+        if sidecar.is_file():
+            buffer.inputs.cifti_metadata = str(sidecar)
+    else:
+        buffer.inputs.bold = space_plan.bold
+        buffer.inputs.bold_mask = space_plan.mask
+
+
+def _connect_volume_spaces(
+    workflow,
+    *,
+    plans,
+    buffers,
+    bold_file,
+    metadata,
+    run_inputs,
+    fmriprep_dirs,
+    omp_nthreads,
+    layout,
+    force,
+    ignore,
+    slice_time_ref,
+):
+    """Generate the volume spaces, by their sources; return the :class:`Generation`."""
+    from fmripost.workflows.resampling import init_bold_minimal_wf
+
+    single = [space_plan for space_plan in plans if space_plan.source == 'single']
+    from_echoes = [space_plan for space_plan in plans if space_plan.source == 'echoes']
+    from_boldref = [space_plan for space_plan in plans if space_plan.source == 'boldref']
     if from_boldref:
         _connect_boldref_spaces(
             workflow,
@@ -190,7 +258,7 @@ def init_space_buffers(
     if not (single or from_echoes):
         # Made from fMRIPrep's outputs in the BOLD reference, which fMRIPrep already
         # processed: nothing from the raw data is replayed
-        return buffers, None
+        return None
 
     generation = resolve_generation(
         bold_file=bold_file,
@@ -214,7 +282,7 @@ def init_space_buffers(
         )
 
     if not single:
-        return buffers, generation
+        return generation
 
     bold_minimal_wf = init_bold_minimal_wf(
         bold_file=bold_file,
@@ -243,7 +311,89 @@ def init_space_buffers(
             ]),
         ])  # fmt:skip
 
-    return buffers, generation
+    return generation
+
+
+def _connect_surface_spaces(
+    workflow,
+    *,
+    run_plan,
+    buffers,
+    bold_file,
+    metadata,
+    run_inputs,
+    omp_nthreads,
+):
+    """Generate the surface spaces and the CIFTI file from their sources' buffers.
+
+    Plans are connected in dependency order (:meth:`~.RunPlan.topological`). An
+    internal surface plan is not generated: only a generated CIFTI file adds one, and
+    the CIFTI file samples fsLR itself.
+    """
+    from fmripost.workflows.surfaces import init_bold_cifti_wf, init_bold_surface_wf
+
+    plans = {space_plan.key: space_plan for space_plan in run_plan.spaces}
+    generated = [
+        space_plan
+        for space_plan in run_plan.topological()
+        if space_plan.action == 'generate' and space_plan.kind in ('surface', 'cifti')
+    ]
+    if not generated:
+        return
+
+    mem_gb = _series_gb(bold_file)
+    for space_plan in generated:
+        if space_plan.kind == 'surface':
+            if space_plan.internal:
+                continue
+
+            [anat_key] = space_plan.depends_on
+            surface_wf = init_bold_surface_wf(
+                plan=space_plan,
+                run_inputs=run_inputs,
+                omp_nthreads=omp_nthreads,
+                mem_gb=mem_gb,
+            )
+            absorb_desc(workflow, surface_wf)
+            workflow.connect([
+                (buffers[anat_key], surface_wf, [('bold', 'inputnode.bold_anat')]),
+                (surface_wf, buffers[space_plan.key], [('outputnode.bold_gifti', 'bold_gifti')]),
+            ])  # fmt:skip
+            continue
+
+        surface_key, volume_key = space_plan.depends_on
+        surface_plan = plans[surface_key]
+        cifti_wf = init_bold_cifti_wf(
+            plan=space_plan,
+            surface_plan=surface_plan,
+            run_inputs=run_inputs,
+            repetition_time=metadata['RepetitionTime'],
+            omp_nthreads=omp_nthreads,
+            mem_gb=mem_gb,
+        )
+        absorb_desc(workflow, cifti_wf)
+        workflow.connect([
+            (buffers[volume_key], cifti_wf, [('bold', 'inputnode.bold_std')]),
+            (cifti_wf, buffers[space_plan.key], [
+                ('outputnode.bold_cifti', 'bold_cifti'),
+                ('outputnode.cifti_metadata', 'cifti_metadata'),
+            ]),
+        ])  # fmt:skip
+        if surface_plan.action == 'collect':
+            workflow.connect([
+                (buffers[surface_key], cifti_wf, [('bold_gifti', 'inputnode.bold_fsLR')]),
+            ])  # fmt:skip
+        else:
+            [anat_key] = surface_plan.depends_on
+            workflow.connect([(buffers[anat_key], cifti_wf, [('bold', 'inputnode.bold_anat')])])
+
+
+def _series_gb(bold_file) -> float:
+    """Size of a BOLD series as float32, in GB, as fMRIPrep estimates it."""
+    import nibabel as nb
+    import numpy as np
+
+    return 4 * float(np.prod(nb.load(bold_file).shape)) / 1024**3
 
 
 def _connect_echo_spaces(
@@ -558,7 +708,7 @@ def target_shape(target, boldref=None):
     return tuple(int(size) + 1 for size in np.ceil(extent / zooms))
 
 
-def space_sources(space_plan, *, bold_file, run_inputs):
+def space_sources(space_plan, *, bold_file, run_inputs, run_plan=None):
     """Return the files the BOLD series and brain mask of one space come from.
 
     A collected series comes from fMRIPrep's series and mask in that space. A
@@ -567,6 +717,10 @@ def space_sources(space_plan, *, bold_file, run_inputs):
     raw echo and fMRIPrep's echo-combination weights (``source='echoes'``), or from
     fMRIPrep's combined series or echoes and weights in the BOLD reference
     (``source='boldref'``).
+
+    A generated surface or CIFTI file comes from fMRIPrep's surfaces, spheres and masks
+    and TemplateFlow's files it was sampled with, and from the plans it depends on,
+    whose sources are listed too when ``run_plan`` is given.
     """
     if space_plan.action == 'collect':
         if space_plan.kind == 'cifti':
@@ -577,6 +731,9 @@ def space_sources(space_plan, *, bold_file, run_inputs):
 
         # The series is masked, and reconstructed, with its mask
         return [space_plan.bold, space_plan.mask]
+
+    if space_plan.kind in ('surface', 'cifti'):
+        return _surface_sources(space_plan, bold_file, run_inputs, run_plan)
 
     static = []
     if space_plan.kind != 'func':
@@ -602,6 +759,48 @@ def space_sources(space_plan, *, bold_file, run_inputs):
         sources += [run_inputs.run2fmap, *_listify(run_inputs.fieldmap['coeffs'])]
 
     return sources
+
+
+def _surface_sources(space_plan, bold_file, run_inputs, run_plan):
+    """The sources of a generated surface or CIFTI file (see :func:`space_sources`)."""
+    plans = {plan.key: plan for plan in run_plan.spaces} if run_plan else {}
+    surface_plan = space_plan
+    if space_plan.kind == 'cifti':
+        surface_plan = plans.get(space_plan.depends_on[0])
+
+    sources = []
+    for key in space_plan.depends_on:
+        if key in plans:
+            sources += space_sources(
+                plans[key],
+                bold_file=bold_file,
+                run_inputs=run_inputs,
+                run_plan=run_plan,
+            )
+
+    def pair(files):
+        return [files['L'], files['R']] if files else []
+
+    surfaces = run_inputs.surfaces
+    if surface_plan is not None and surface_plan.action == 'generate':
+        for name in ('white', 'pial', 'midthickness'):
+            sources += pair(surfaces.get(name))
+
+        if surface_plan.subject_sphere:
+            sources += pair(surfaces['spheres'][surface_plan.subject_sphere])
+
+        sources += pair(surface_plan.template_files.get('sphere'))
+        sources += pair(surface_plan.resampled_midthickness)
+        if surface_plan.goodvoxels_mask:
+            sources.append(surface_plan.goodvoxels_mask)
+
+    if space_plan.kind == 'cifti':
+        if surface_plan is not None and surface_plan.action == 'generate':
+            sources += pair(surfaces.get('cortex_mask'))
+
+        sources += [*pair(space_plan.template_files['dparc']), space_plan.template_files['dseg']]
+
+    return list(dict.fromkeys(str(source) for source in sources))
 
 
 def space_slug(plan):
