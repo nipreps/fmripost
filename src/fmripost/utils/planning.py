@@ -124,9 +124,18 @@ class SpacePlan:
     anat2target: tuple[str, ...] = ()
     #: Whether each transform in :attr:`anat2target` is inverted
     anat2target_inverse: tuple[bool, ...] = ()
-    #: How a generated volume series is made: ``'single'`` (from the raw series),
-    #: ``'echoes'`` or ``'boldref'`` (multi-echo runs)
+    #: How a generated volume series is made:
+    #:
+    #: - ``'single'``: the raw series, resampled in one step;
+    #: - ``'echoes'`` (multi-echo): each raw echo, resampled in one step, combined with
+    #:   fMRIPrep's echo-combination weights, resampled to the target;
+    #: - ``'boldref'`` (multi-echo, without raw echoes): the combined series in the BOLD
+    #:   reference (:attr:`boldref_bold`, or fMRIPrep's echoes combined there with the
+    #:   weights), resampled to the target. The data are interpolated twice.
     source: Literal['single', 'echoes', 'boldref'] = 'single'
+    #: fMRIPrep's combined series in the BOLD reference (``source='boldref'``), or
+    #: ``None`` to combine fMRIPrep's echoes there
+    boldref_bold: str | None = None
     #: Keys of the internal plans this plan is built from (surfaces, CIFTI)
     depends_on: tuple[str, ...] = ()
     #: TemplateFlow files resolved during planning (spheres, CIFTI atlases), by role.
@@ -271,8 +280,13 @@ class RunPlan:
 
         Generated surfaces and CIFTI files are made from other plans' series
         (``depends_on``), which need the raw series only if they are generated too.
+        Multi-echo spaces made in the BOLD reference (``source='boldref'``) are made from
+        fMRIPrep's outputs.
         """
-        return any(plan.kind not in ('surface', 'cifti') for plan in self.generated)
+        return any(
+            plan.kind not in ('surface', 'cifti') and plan.source != 'boldref'
+            for plan in self.generated
+        )
 
     def topological(self) -> tuple[SpacePlan, ...]:
         """Return the plans with every plan after the plans it depends on.
@@ -498,6 +512,14 @@ def plan_run(
       (usually empty), and the run's coregistration BOLD reference;
     - ``func``/``boldref``: the run's coregistration BOLD reference.
 
+    A multi-echo space is generated from the raw echoes when they and fMRIPrep's
+    echo-combination weights are there (``source='echoes'``): each echo is resampled in
+    one step, and they are combined with the weights in the target space. Otherwise it
+    is made in the BOLD reference (``source='boldref'``), from fMRIPrep's combined
+    series there or its echoes combined with the weights, and resampled to the target
+    with the coregistration and the chain only; the data are then interpolated twice,
+    which is logged as a warning.
+
     A surface space is collected when fMRIPrep wrote its BOLD surfaces for both
     hemispheres. Otherwise it is generated: sampled from the series in the anatomical
     reference (an ``anat`` plan, added as an internal plan if not requested, which the
@@ -526,9 +548,8 @@ def plan_run(
     has_raw_bold
         Whether the raw BOLD series is available.
     multi_echo
-        Whether the run is multi-echo. Its spaces cannot be generated, because
-        the fMRIPost tools do not combine echoes: they must be collected from fMRIPrep's
-        optimally combined outputs.
+        Whether the run is multi-echo. It is also when its collected derivatives say so
+        (:attr:`~.collect.RunInputs.multi_echo`).
     force_resample
         Generate every space, even those fMRIPrep wrote.
     ignore_goodvoxels
@@ -550,6 +571,7 @@ def plan_run(
         such space and what it misses), or ``cifti_density`` is unknown.
 
     """
+    multi_echo = multi_echo or run_inputs.multi_echo
     requested = {}
     for space, spec in spaces:
         space, spec = canonical_reference(space, spec)
@@ -814,7 +836,18 @@ def _plan_volume(
         )
         return plan, []
 
-    missing = _missing_for_generation(run_inputs, space, spec, kind, has_raw_bold, multi_echo)
+    source, boldref_bold = 'single', None
+    if not multi_echo:
+        missing = _missing_for_generation(run_inputs, space, spec, kind, has_raw_bold)
+    else:
+        source, boldref_bold, missing = _multi_echo_route(
+            run_inputs,
+            space,
+            spec,
+            kind,
+            has_raw_bold,
+        )
+
     chain, inverse = (), ()
     target = _chain_target(run_inputs, space, spec, kind)
     if target and run_inputs.coreg_chain:
@@ -837,8 +870,65 @@ def _plan_volume(
         anat2std=chain[0] if single else None,
         anat2target=chain,
         anat2target_inverse=inverse,
+        source=source,
+        boldref_bold=boldref_bold,
     )
+    if source == 'boldref':
+        LOGGER.warning(
+            f'{plan.key} of {Path(run_inputs.bold_file).name} is made from the combined '
+            "series in fMRIPrep's BOLD reference, without the raw echoes: its data are "
+            'interpolated twice (by fMRIPrep, then here).'
+        )
+
     return plan, []
+
+
+def _multi_echo_route(
+    run_inputs: RunInputs,
+    space: str,
+    spec: dict,
+    kind: str,
+    has_raw_bold: bool,
+) -> tuple[str, str | None, list[str]]:
+    """Choose how a multi-echo space is generated: from the raw echoes, or in the BOLD reference.
+
+    Returns
+    -------
+    source
+        ``'echoes'`` or ``'boldref'`` (see :attr:`SpacePlan.source`).
+    boldref_bold
+        fMRIPrep's combined series in the BOLD reference, for ``'boldref'``.
+    missing
+        What neither route has, or an empty list.
+
+    """
+    from_echoes = _missing_for_generation(
+        run_inputs,
+        space,
+        spec,
+        kind,
+        has_raw_bold,
+        source='echoes',
+    )
+    if not from_echoes:
+        return 'echoes', None, []
+
+    from_boldref = _missing_for_generation(
+        run_inputs,
+        space,
+        spec,
+        kind,
+        has_raw_bold,
+        source='boldref',
+    )
+    if not from_boldref:
+        return 'boldref', run_inputs.preproc.get('func', {}).get('bold'), []
+
+    missing = (
+        f'from the raw echoes: {", ".join(from_echoes)}; '
+        f"or from fMRIPrep's BOLD reference: {', '.join(from_boldref)}"
+    )
+    return 'single', None, [missing]
 
 
 #: fMRIPrep's fsnative surfaces every generated surface space needs
@@ -1202,18 +1292,38 @@ def _missing_for_generation(
     spec: dict,
     kind: str,
     has_raw_bold: bool,
-    multi_echo: bool = False,
+    source: Literal['single', 'echoes', 'boldref'] = 'single',
 ) -> list[str]:
-    required = [
-        ('raw BOLD series', has_raw_bold),
-        (
-            "single-echo raw BOLD series (multi-echo runs need fMRIPrep's combined outputs)",
-            not multi_echo,
-        ),
-        ('head-motion transforms', run_inputs.hmc),
-        ('boldref-space brain mask', run_inputs.bold_mask),
-    ]
-    if run_inputs.fmap_id:
+    """List what generating a space misses, by the route of :attr:`SpacePlan.source`.
+
+    The ``'boldref'`` route starts from fMRIPrep's BOLD reference, where head motion
+    and distortion are already corrected: it needs fMRIPrep's combined series there,
+    or its echoes and echo-combination weights.
+    """
+    required = []
+    if source == 'boldref':
+        combined = run_inputs.preproc.get('func', {}).get('bold')
+        echoes = len(run_inputs.echoes) > 1 and run_inputs.echo_weights
+        description = (
+            "fMRIPrep's combined series in the BOLD reference ('func' in its "
+            '--output-spaces), or its echoes (--me-output-echos) and echo-combination '
+            'weights'
+        )
+        required.append((description, combined or echoes))
+    else:
+        required += [
+            ('raw BOLD series', has_raw_bold),
+            ('head-motion transforms', run_inputs.hmc),
+        ]
+
+    if source == 'echoes':
+        required += [
+            ('raw echoes', len(run_inputs.raw_echoes) > 1),
+            ("fMRIPrep's echo-combination weights", run_inputs.echo_weights),
+        ]
+
+    required.append(('boldref-space brain mask', run_inputs.bold_mask))
+    if run_inputs.fmap_id and source != 'boldref':
         required += [
             (
                 f'coefficients of fieldmap {run_inputs.fmap_id}',

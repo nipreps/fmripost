@@ -20,11 +20,15 @@ Workflows
 
 .. automodule:: fmripost.workflows.resampling
 
+.. automodule:: fmripost.workflows.echoes
+
 **********
 Interfaces
 **********
 
 .. automodule:: fmripost.interfaces.nipost
+
+.. automodule:: fmripost.interfaces.echoes
 
 .. automodule:: fmripost.interfaces.afni
    :members:

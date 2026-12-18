@@ -54,6 +54,25 @@ func:
           desc: goodvoxels
           suffix: mask
           extension: [.nii.gz, .nii]
+    # Multi-echo runs: the echo-combination weights tedana computed, which fMRIPrep
+    # writes in the BOLD reference (one volume per echo; the name is provisional)
+    echo_weights:
+      entities:
+        - datatype: func
+          echo: null
+          space: [boldref, null]
+          desc: optcom
+          suffix: weights
+          extension: [.nii.gz, .nii]
+    # Multi-echo runs: fMRIPrep's T2* map in the BOLD reference, which it writes for
+    # every multi-echo run
+    t2star:
+      entities:
+        - datatype: func
+          echo: null
+          space: [boldref, null]
+          suffix: T2starmap
+          extension: [.nii.gz, .nii]
     # Sidecars of every preprocessed BOLD series of the run, in any space,
     # which record whether fMRIPrep applied slice-timing correction. The single echoes
     # of a multi-echo run (--me-output-echos) are not collected here.
@@ -64,6 +83,21 @@ func:
           desc: preproc
           suffix: bold
           extension: .json
+      multi: true
+
+# fMRIPrep's preprocessed BOLD series of each echo of a multi-echo run, in the BOLD
+# reference (--me-output-echos). "{echo}" is bound to any echo.
+echoes:
+  queries:
+    bold:
+      entities:
+        - datatype: func
+          echo: "{echo}"
+          part: [mag, null]
+          space: null
+          desc: preproc
+          suffix: bold
+          extension: [.nii.gz, .nii]
       multi: true
 
 # Anatomical images beyond nipost's bundled "anat" spec: FreeSurfer's segmentation,
