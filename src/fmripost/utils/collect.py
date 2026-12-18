@@ -654,14 +654,13 @@ def _file_density(path: str) -> str | None:
 
 def _by_hemisphere(
     files: Iterable[str],
-    key: Callable[[dict], str | None],
+    key: Callable[[dict], str],
     what: str,
 ) -> dict[str, dict[str, str]]:
     """Group surface files into ``{'L': path, 'R': path}`` pairs.
 
-    ``key`` maps a file's entities (with ``den``) to the pair it belongs to, or to
-    ``None`` to skip the file. A pair missing a hemisphere, or with two files for
-    one hemisphere, is an error.
+    ``key`` maps a file's entities (with ``den``) to the pair it belongs to. A pair
+    missing a hemisphere, or with two files for one hemisphere, is an error.
 
     Examples
     --------
@@ -679,9 +678,6 @@ def _by_hemisphere(
         entities = parse_file_entities(str(path))
         entities['den'] = _file_density(path)
         name = key(entities)
-        if name is None:
-            continue
-
         pair = pairs.setdefault(name, {})
         hemi = entities.get('hemi')
         if hemi in pair:
