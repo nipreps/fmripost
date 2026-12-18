@@ -793,3 +793,34 @@ def test_collect_run_surfaces_from_several_datasets(tmp_path):
         'fsLR:desc-reg',
         'fsaverage:desc-reg',
     ]
+
+
+def test_collect_run_surface_two_files_one_hemisphere(tmp_path):
+    """Two files for one hemisphere (here, session- and subject-level) are an error."""
+    root = _make(
+        tmp_path,
+        'duplicate',
+        {
+            '01': [
+                {'anat': ANAT + ANAT_SURFACES},
+                {
+                    'session': '1',
+                    'anat': [{'hemi': 'L', 'suffix': 'white', 'extension': '.surf.gii'}],
+                    'func': FUNC_MINIMAL,
+                },
+            ],
+        },
+    )
+
+    with pytest.raises(ValueError, match=r'More than one surface \(white\) for hemi-L'):
+        collect_run(_raw('1'), fmriprep_dirs=[root], references=[('fsnative', {})])
+
+
+def test_collect_run_surfaces_conflict(tmp_path):
+    """Two datasets with different files for the same sphere are an error."""
+    msmsulc = [item for item in ANAT_SURFACES if item.get('desc') == 'msmsulc']
+    first = _make(tmp_path, 'first', {'01': {'anat': ANAT + ANAT_SURFACES}})
+    second = _make(tmp_path, 'second', {'01': {'anat': msmsulc, 'func': FUNC_MINIMAL}})
+
+    with pytest.raises(ValueError, match=r"surfaces\['spheres'\]\['fsLR:desc-msmsulc'\]"):
+        collect_run(_raw(), fmriprep_dirs=[first, second], references=[('fsnative', {})])
