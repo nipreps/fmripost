@@ -206,7 +206,21 @@ def test_collect_run_full(tmp_path):
         },
     }
 
+    # Chain endpoints
+    assert inputs.coreg_source == 'boldref'
+    assert inputs.coreg_target == 'T1w'
+    assert inputs.anat_ref == 'T1w'
+
+    # No surface space or CIFTI density, so no good-voxels mask and no surface settings
+    assert inputs.goodvoxels_mask is None
+    assert inputs.fmriprep_settings == {}
+
     # Anatomical derivatives
+    assert _names(inputs.anat_xfms) == [
+        'sub-01_from-MNI152NLin6Asym_to-T1w_mode-image_xfm.h5',
+        'sub-01_from-T1w_to-MNI152NLin2009cAsym_mode-image_xfm.h5',
+        'sub-01_from-T1w_to-MNI152NLin6Asym_mode-image_xfm.h5',
+    ]
     assert _names(inputs.anat2std) == {
         'MNI152NLin2009cAsym': 'sub-01_from-T1w_to-MNI152NLin2009cAsym_mode-image_xfm.h5',
         'MNI152NLin6Asym': 'sub-01_from-T1w_to-MNI152NLin6Asym_mode-image_xfm.h5',
@@ -302,6 +316,8 @@ def test_collect_run_session_coreg_chain(tmp_path):
         'sub-01_ses-1_task-rest_run-1_from-run_to-session_mode-image_desc-coreg_xfm.txt',
         'sub-01_ses-1_from-session_to-anat_mode-image_xfm.txt',
     ]
+    assert inputs.coreg_source == 'run'
+    assert inputs.coreg_target == 'anat'
 
 
 def test_collect_run_anat_from_other_session(tmp_path):
@@ -824,3 +840,125 @@ def test_collect_run_surfaces_conflict(tmp_path):
 
     with pytest.raises(ValueError, match=r"surfaces\['spheres'\]\['fsLR:desc-msmsulc'\]"):
         collect_run(_raw(), fmriprep_dirs=[first, second], references=[('fsnative', {})])
+
+
+def _xfm(frm, to, extension='.h5'):
+    return {'from': frm, 'to': to, 'mode': 'image', 'suffix': 'xfm', 'extension': extension}
+
+
+@pytest.mark.parametrize('label', ['anat', 'T1w', 'T2w'])
+def test_collect_run_transform_labels(tmp_path, label):
+    """Every image-mode transform is collected, whatever fMRIPrep called its reference."""
+    anat = [
+        {'desc': 'preproc', 'suffix': 'T2w' if label == 'T2w' else 'T1w'},
+        _xfm(label, 'MNI152NLin6Asym'),
+        _xfm('MNI152NLin6Asym', label),
+        # Not requested: in anat_xfms, but not in anat2std
+        _xfm(label, 'MNIInfant+2'),
+        _xfm(label, 'fsnative', '.txt'),
+        _xfm('fsnative', label, '.txt'),
+        # Not image-mode transforms
+        {'from': label, 'to': 'fsnative', 'mode': 'points', 'suffix': 'xfm', 'extension': '.h5'},
+    ]
+    # Not named after the label: pybids would take a folder named "anat" for the datatype
+    root = _make(tmp_path, f'labels-{label}', {'01': {'anat': anat, 'func': FUNC_MINIMAL}})
+
+    inputs = collect_run(_raw(), fmriprep_dirs=[root])
+    assert sorted(_names(inputs.anat_xfms)) == sorted(
+        [
+            f'sub-01_from-{label}_to-MNI152NLin6Asym_mode-image_xfm.h5',
+            f'sub-01_from-{label}_to-MNIInfant+2_mode-image_xfm.h5',
+            f'sub-01_from-{label}_to-fsnative_mode-image_xfm.txt',
+            f'sub-01_from-MNI152NLin6Asym_to-{label}_mode-image_xfm.h5',
+            f'sub-01_from-fsnative_to-{label}_mode-image_xfm.txt',
+        ]
+    )
+    assert _names(inputs.anat2std) == {
+        'MNI152NLin6Asym': f'sub-01_from-{label}_to-MNI152NLin6Asym_mode-image_xfm.h5',
+    }
+    assert _names(inputs.std2anat) == {
+        'MNI152NLin6Asym': f'sub-01_from-MNI152NLin6Asym_to-{label}_mode-image_xfm.h5',
+    }
+    assert inputs.anat_ref == ('T2w' if label == 'T2w' else 'T1w')
+
+
+def test_collect_run_two_anatomical_transforms(tmp_path):
+    """Transforms to one template from two anatomical labels are ambiguous."""
+    anat = [*ANAT, _xfm('T2w', 'MNI152NLin6Asym')]
+    root = _make(tmp_path, 'two', {'01': {'anat': anat, 'func': FUNC_MINIMAL}})
+
+    with pytest.raises(ValueError, match='More than one transform between'):
+        collect_run(_raw(), fmriprep_dirs=[root])
+
+
+def test_collect_run_transform_session_and_subject(tmp_path):
+    """The same transform at session and subject level is ambiguous."""
+    root = _make(
+        tmp_path,
+        'levels',
+        {
+            '01': [
+                {'anat': [_xfm('T1w', 'MNI152NLin6Asym')]},
+                {'session': '1', 'anat': ANAT, 'func': FUNC_MINIMAL},
+            ],
+        },
+    )
+
+    with pytest.raises(ValueError, match='More than one transform from T1w to MNI152NLin6Asym'):
+        collect_run(_raw('1'), fmriprep_dirs=[root])
+
+
+def test_collect_run_transforms_from_several_datasets(tmp_path):
+    """Transforms are combined across datasets, but must not conflict."""
+    first = _make(tmp_path, 'first', {'01': {'anat': ANAT, 'func': FUNC_MINIMAL}})
+    second = _make(tmp_path, 'second', {'01': {'anat': [_xfm('T1w', 'MNIInfant+2')]}})
+
+    inputs = collect_run(_raw(), fmriprep_dirs=[first, second])
+    assert _names(inputs.anat_xfms) == [
+        'sub-01_from-MNI152NLin6Asym_to-T1w_mode-image_xfm.h5',
+        'sub-01_from-T1w_to-MNI152NLin2009cAsym_mode-image_xfm.h5',
+        'sub-01_from-T1w_to-MNI152NLin6Asym_mode-image_xfm.h5',
+        'sub-01_from-T1w_to-MNIInfant+2_mode-image_xfm.h5',
+    ]
+    assert str(second) in inputs.anat_xfms[-1]
+
+    third = _make(tmp_path, 'third', {'01': {'anat': [_xfm('T1w', 'MNI152NLin6Asym')]}})
+    with pytest.raises(ValueError, match='Conflicting derivatives for anat_xfms'):
+        collect_run(_raw(), fmriprep_dirs=[first, third])
+
+
+def _write_config(path, **workflow):
+    """Write a minimal fmriprep.toml for subject 01."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lines = ['[execution]', 'processing_groups = ["sub-01"]', '', '[workflow]']
+    lines += [f'{key} = {str(value).lower()}' for key, value in workflow.items()]
+    path.write_text('\n'.join(lines) + '\n')
+
+
+def test_collect_run_goodvoxels_and_settings(tmp_path):
+    """The good-voxels mask is collected, and surface settings come from fmriprep.toml."""
+    func = [
+        *FUNC_MINIMAL,
+        {**RUN, 'space': 'T1w', 'desc': 'goodvoxels', 'suffix': 'mask'},
+    ]
+    root = _make(tmp_path, 'goodvoxels', {'01': {'anat': ANAT, 'func': func}})
+
+    # Without a configuration, the settings are unknown
+    inputs = collect_run(_raw(), fmriprep_dirs=[root], references=[('fsnative', {})])
+    assert _names(inputs.goodvoxels_mask) == (
+        'sub-01_task-rest_run-1_space-T1w_desc-goodvoxels_mask.nii.gz'
+    )
+    assert inputs.fmriprep_settings == {'run_msmsulc': None, 'project_goodvoxels': None}
+
+    _write_config(
+        root / 'sub-01' / 'log' / '20261218-120000_abc' / 'fmriprep.toml',
+        run_msmsulc=False,
+        project_goodvoxels=True,
+    )
+    inputs = collect_run(_raw(), fmriprep_dirs=[root], references=[('fsnative', {})])
+    assert inputs.fmriprep_settings == {'run_msmsulc': False, 'project_goodvoxels': True}
+
+    # A CIFTI density reads them too; volume outputs alone do not
+    inputs = collect_run(_raw(), fmriprep_dirs=[root], cifti_density='91k')
+    assert inputs.fmriprep_settings == {'run_msmsulc': False, 'project_goodvoxels': True}
+    assert collect_run(_raw(), fmriprep_dirs=[root]).fmriprep_settings == {}
