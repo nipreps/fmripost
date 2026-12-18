@@ -5,6 +5,7 @@ import logging
 from types import SimpleNamespace
 
 import pytest
+from nipype.interfaces.base import isdefined
 
 from fmripost.utils.planning import RunPlan, SpacePlan
 from fmripost.workflows.runs import (
@@ -65,6 +66,21 @@ def test_collected_surface_buffers(tmp_path):
     assert buffers['fsLR:den-91k'].inputs.cifti_metadata == str(sidecar)
     assert buffers['T1w'].inputs.bold == 'bold.nii.gz'
     assert 'collected from *fMRIPrep* in T1w, fsLR:den-32k, fsLR:den-91k' in workflow.__desc__
+
+    # Without a sidecar, the CIFTI file has no metadata
+    sidecar.unlink()
+    workflow = Workflow(name='wf')
+    workflow.__desc__ = ''
+    buffers, _ = init_space_buffers(
+        workflow,
+        plan=RunPlan(spaces=(cifti,), processing_key='fsLR:den-91k'),
+        bold_file='bold.nii.gz',
+        metadata={},
+        run_inputs=None,
+        fmriprep_dirs=[],
+        omp_nthreads=1,
+    )
+    assert not isdefined(buffers['fsLR:den-91k'].inputs.cifti_metadata)
 
 
 def test_warn_or_raise_raises():

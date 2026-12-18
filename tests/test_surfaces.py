@@ -300,3 +300,56 @@ def test_check_cifti_grid(tmp_path):
     nb.Nifti1Image(np.zeros((5, 4, 4, 3), dtype='float32'), np.eye(4)).to_filename(resized)
     with pytest.raises(ValueError, match=r'shape \(5, 4, 4\)'):
         check_cifti_grid(str(resized), str(atlas))
+
+
+def test_cifti_wf_with_resampled_midthickness(bold_file):
+    """A collected fsLR midthickness is used, and none is made."""
+    resampled = _pair('space-fsLR_den-32k_midthickness.surf.gii')
+    workflow = init_bold_cifti_wf(
+        plan=_cifti(),
+        surface_plan=_fslr(resampled_midthickness=resampled),
+        run_inputs=_run_inputs(bold_file),
+        repetition_time=2.0,
+    )
+    inputs = _node(workflow, 'bold_fsLR_resampling_wf.inputnode').inputs
+    assert inputs.midthickness_fsLR == list(resampled.values())
+    assert not isdefined(inputs.volume_roi)
+    names = {name.split('.')[0] for name in workflow.list_node_names()}
+    assert 'resample_midthickness_fsLR_wf' not in names
+
+
+def test_wb_vol_surf_wf_without_dilation():
+    from fmripost.workflows.surfaces import init_wb_vol_surf_wf
+
+    workflow = init_wb_vol_surf_wf(omp_nthreads=1, mem_gb=1.0, dilate=False)
+    assert 'metric_dilate' not in workflow.list_node_names()
+    edges = {(src.name, dst.name) for src, dst in workflow._graph.edges()}
+    assert ('volume_to_surface', 'outputnode') in edges
+
+
+def test_cifti_sources_from_collected_surfaces(bold_file):
+    """A CIFTI file made from fMRIPrep's fsLR series needs none of the surfaces."""
+    mni6 = SpacePlan(
+        'MNI152NLin6Asym',
+        {'res': '2'},
+        'collect',
+        'template',
+        bold='mni.nii.gz',
+        mask='m.nii.gz',
+    )
+    bold = _pair('bold.func.gii')
+    surface = SpacePlan('fsLR', {'den': '32k'}, 'collect', 'surface', bold=bold)
+    plan = RunPlan(spaces=(mni6, surface, _cifti()), processing_key='MNI152NLin6Asym:res-2')
+    sources = space_sources(
+        _cifti(),
+        bold_file=bold_file,
+        run_inputs=_run_inputs(bold_file),
+        run_plan=plan,
+    )
+    assert sources == [
+        *bold.values(),
+        'mni.nii.gz',
+        'm.nii.gz',
+        *CIFTI_FILES['dparc'].values(),
+        CIFTI_FILES['dseg'],
+    ]
