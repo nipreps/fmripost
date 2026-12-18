@@ -36,6 +36,7 @@ from fmripost.utils.collect import (
     RUN_ENTITIES,
     RunInputs,
     canonical_reference,
+    fsaverage_name,
     reference_key,
     template_key,
 )
@@ -133,10 +134,17 @@ def output_entities(space: str, spec: Mapping | None = None) -> dict:
     {'space': 'T1w'}
     >>> output_entities('run')
     {}
-    >>> output_entities('fsaverage', {'den': '10k'})
-    {'space': 'fsaverage', 'den': '10k'}
+    >>> output_entities('fsLR', {'den': '32k'})
+    {'space': 'fsLR', 'den': '32k'}
     >>> output_entities('fsnative')
     {'space': 'fsnative'}
+
+    fsaverage outputs are named by their FreeSurfer names, without a density:
+
+    >>> output_entities('fsaverage', {'den': '10k'})
+    {'space': 'fsaverage5'}
+    >>> output_entities('fsaverage', {'den': '164k'})
+    {'space': 'fsaverage'}
 
     """
     spec = dict(spec or {})
@@ -146,6 +154,9 @@ def output_entities(space: str, spec: Mapping | None = None) -> dict:
 
     if kind == 'anat':
         return {'space': 'T1w'}
+
+    if legacy := fsaverage_name(space, spec):
+        return {'space': legacy}
 
     entities = {'space': space}
     if 'cohort' in spec:
