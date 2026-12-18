@@ -1,9 +1,11 @@
 """Tests for fmripost.workflows.resampling (workflow construction)."""
 
+import dataclasses
 import re
 from pathlib import Path
 
 import pytest
+from nipype.interfaces.base import isdefined
 
 from fmripost.utils.collect import RunInputs
 from fmripost.utils.planning import SpacePlan, StcDecision
@@ -32,6 +34,7 @@ def files(tmp_path):
         'run2session.txt',
         'session2anat.txt',
         'anat2mni6.h5',
+        'tpl2tpl.h5',
         'mask.nii.gz',
         'run2fmap.txt',
         'coeff.nii.gz',
@@ -130,7 +133,9 @@ def test_resample_wf_template(files):
     resample = workflow.get_node('resample')
     assert resample.inputs.hmc_xfm == files['hmc']
     assert resample.inputs.coreg_xfms == [files['run2session'], files['session2anat']]
-    assert resample.inputs.anat2std_xfm == files['anat2mni6']
+    assert resample.inputs.anat2target_xfms == [files['anat2mni6']]
+    assert resample.inputs.anat2target_inverse == [False]
+    assert not isdefined(resample.inputs.anat2std_xfm)
     assert resample.inputs.target_ref == files['target']
     assert resample.inputs.nthreads == 4
     assert resample.n_procs == 4
@@ -143,9 +148,31 @@ def test_resample_wf_template(files):
         files['session2anat'],
         files['anat2mni6'],
     ]
+    assert mask.inputs.inverse == [False, False, False]
     assert mask.inputs.target_ref == files['target']
     assert mask.inputs.order == 0
     assert 'spatial normalization' in workflow.__desc__
+    assert 'TemplateFlow' not in workflow.__desc__
+
+
+def test_resample_wf_chain(files):
+    """A chain of transforms, some inverted, is passed on in order with its flags."""
+    plan = dataclasses.replace(
+        _plan(files),
+        anat2std=None,
+        anat2target=(files['anat2mni6'], files['tpl2tpl']),
+        anat2target_inverse=(False, True),
+    )
+    workflow = _build(files, plan=plan)
+
+    resample = workflow.get_node('resample')
+    assert resample.inputs.anat2target_xfms == [files['anat2mni6'], files['tpl2tpl']]
+    assert resample.inputs.anat2target_inverse == [False, True]
+    mask = workflow.get_node('resample_mask')
+    assert mask.inputs.transforms[-2:] == [files['anat2mni6'], files['tpl2tpl']]
+    assert mask.inputs.inverse == [False, False, False, True]
+    # The second transform is not fMRIPrep's
+    assert "TemplateFlow's template-to-template transforms" in workflow.__desc__
 
 
 def test_resample_wf_anat(files):

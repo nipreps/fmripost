@@ -295,9 +295,10 @@ def test_plan_lists_every_unsatisfiable_space():
         plan_run(run_inputs, [MNI09, ('T1w', {}), ('func', {})], has_raw_bold=False)
 
     message = str(excinfo.value)
+    # Without a coregistration, there is no space to start a transform chain from
     assert (
         '- MNI152NLin2009cAsym: missing raw BOLD series, head-motion transforms, '
-        'coregistration transforms, anatomical-to-MNI152NLin2009cAsym transform'
+        'coregistration transforms\n'
     ) in message
     assert (
         '- T1w: missing raw BOLD series, head-motion transforms, '
@@ -1231,3 +1232,125 @@ def test_get_output_spaces_checks_surfaces_when_not_allowed():
 
     with pytest.raises(ValueError, match='needs a density'):
         get_output_spaces(_parsed('fsLR'))
+
+
+# Transform chains (find_anat_chain). Planning only reads the transforms' names.
+
+
+def _xfm(frm, to, extension='.h5'):
+    return f'/d/sub-01_from-{frm}_to-{to}_mode-image_xfm{extension}'
+
+
+def _coreg(to):
+    return (f'/d/sub-01_task-rest_from-boldref_to-{to}_mode-image_desc-coreg_xfm.txt',)
+
+
+def _chain_inputs(coreg_to='T1w', anat_xfms=(), anat=None, **kwargs):
+    """Return generation-ready inputs with BIDS-named transforms."""
+    return _run_inputs(
+        coreg_chain=_coreg(coreg_to),
+        anat_xfms=tuple(anat_xfms),
+        anat2std={},
+        anat=anat or {'t1w_preproc': 'T1w.nii.gz', 'mask': 'T1w_mask.nii.gz'},
+        **kwargs,
+    )
+
+
+@pytest.mark.parametrize(
+    ('coreg_to', 'xfm_from', 'anat'),
+    [
+        # Coregistration to "anat", transforms from the reference's modality
+        ('anat', 'T1w', None),
+        # and the reverse
+        ('T1w', 'anat', None),
+        # T2w-only data: "anat" is the T2w reference
+        ('anat', 'T2w', {'t2w_preproc': 'T2w.nii.gz', 'mask': 'T2w_mask.nii.gz'}),
+    ],
+)
+def test_find_anat_chain_aliases(coreg_to, xfm_from, anat):
+    run_inputs = _chain_inputs(coreg_to, [_xfm(xfm_from, 'MNI152NLin6Asym')], anat)
+    chain, inverse = planning.find_anat_chain(run_inputs, 'MNI152NLin6Asym')
+    # The file itself, not its aliased name
+    assert chain == (_xfm(xfm_from, 'MNI152NLin6Asym'),)
+    assert inverse == (False,)
+
+
+def test_find_anat_chain_anat_is_not_t2w():
+    """With a T1w reference, T2w is another space: anat is not an alias of it."""
+    run_inputs = _chain_inputs('anat', [_xfm('T2w', 'MNI152NLin6Asym')])
+    with pytest.raises(ValueError, match='T1w'):
+        planning.find_anat_chain(run_inputs, 'MNI152NLin6Asym')
+
+
+def test_find_anat_chain_ambiguous_aliases():
+    run_inputs = _chain_inputs(
+        'T1w',
+        [_xfm('anat', 'MNI152NLin6Asym'), _xfm('T1w', 'MNI152NLin6Asym')],
+    )
+    with pytest.raises(ValueError, match='two transforms link the same spaces'):
+        planning.find_anat_chain(run_inputs, 'MNI152NLin6Asym')
+
+
+def test_plan_template_chain_inverted_cohort():
+    """A linear template-to-anatomical transform is inverted, and cohorts use '+'."""
+    xfm = _xfm('MNIPediatricAsym+1', 'T1w', '.txt')
+    # The processing space is always planned
+    run_inputs = _chain_inputs('T1w', [xfm, _xfm('T1w', 'MNI152NLin6Asym')])
+    pediatric = ('MNIPediatricAsym', {'cohort': '1', 'res': '2'})
+    plan = plan_run(run_inputs, [pediatric], has_raw_bold=True)
+
+    space = next(item for item in plan.spaces if item.space == 'MNIPediatricAsym')
+    assert space.anat2target == (xfm,)
+    assert space.anat2target_inverse == (True,)
+    # Not a single forward file, so not anat2std
+    assert space.anat2std is None
+    assert space.anat_chain == ((xfm,), (True,))
+
+
+def test_plan_template_chain_two_steps():
+    xfms = [_xfm('T1w', 'MNI152NLin6Asym'), _xfm('MNI152NLin6Asym', 'MNI152NLin2009cAsym')]
+    run_inputs = _chain_inputs('T1w', xfms)
+    plan = plan_run(run_inputs, [MNI09], has_raw_bold=True)
+
+    by_key = {item.key: item for item in plan.spaces}
+    assert by_key['MNI152NLin2009cAsym'].anat2target == tuple(xfms)
+    assert by_key['MNI152NLin2009cAsym'].anat2std is None
+    # The processing space's chain is the direct file, which tools still read as anat2std
+    assert by_key['MNI152NLin6Asym:res-2'].anat2target == (xfms[0],)
+    assert by_key['MNI152NLin6Asym:res-2'].anat2std == xfms[0]
+
+
+def test_plan_anat_chain():
+    """The anat kind targets the anatomical reference, from where coregistration ends."""
+    # Usually the coregistration ends in the reference, so the chain is empty
+    run_inputs = _chain_inputs('anat', [_xfm('T1w', 'MNI152NLin6Asym')])
+    plan = plan_run(run_inputs, [('anat', {})], has_raw_bold=True)
+    anat = next(item for item in plan.spaces if item.space == 'anat')
+    assert anat.anat2target == ()
+
+    # A coregistration to T2w, with a T1w reference, needs fMRIPrep's T2w-to-T1w transform
+    t2w2t1w = _xfm('T2w', 'T1w', '.txt')
+    xfms = [_xfm('T1w', 'MNI152NLin6Asym'), t2w2t1w]
+    plan = plan_run(_chain_inputs('T2w', xfms), [('anat', {})], has_raw_bold=True)
+    by_key = {item.key: item for item in plan.spaces}
+    assert by_key['anat'].anat2target == (t2w2t1w,)
+    assert by_key['MNI152NLin6Asym:res-2'].anat2target == (t2w2t1w, xfms[0])
+
+    with pytest.raises(ValueError, match='transform chain from T2w to T1w'):
+        plan_run(
+            _chain_inputs('T2w', [_xfm('T1w', 'MNI152NLin6Asym')]),
+            [('anat', {})],
+            has_raw_bold=True,
+        )
+
+
+def test_plan_chain_failures():
+    # No transform links the anatomical reference to anything with a template
+    run_inputs = _chain_inputs('T1w', [_xfm('fsnative', 'T1w', '.txt')])
+    with pytest.raises(ValueError, match='transform chain from T1w to MNI152NLin6Asym'):
+        plan_run(run_inputs, [], has_raw_bold=True)
+
+    # The coregistration's last transform has no "to" entity
+    run_inputs = _run_inputs(coreg_chain=('c.txt',), anat_xfms=(_xfm('T1w', 'MNI152NLin6Asym'),))
+    with pytest.raises(ValueError, match="coregistration chain's target space is unknown"):
+        plan_run(run_inputs, [], has_raw_bold=True)

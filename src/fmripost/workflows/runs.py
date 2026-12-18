@@ -375,9 +375,7 @@ def space_sources(space_plan, *, bold_file, run_inputs):
     sources = [bold_file, run_inputs.bold_mask, run_inputs.hmc]
     if space_plan.kind != 'func':
         sources += list(run_inputs.coreg_chain or ())
-
-    if space_plan.kind == 'template':
-        sources.append(space_plan.anat2std)
+        sources += list(space_plan.anat_chain[0])
 
     if run_inputs.fmap_id:
         from fmripost.workflows.resampling import _listify

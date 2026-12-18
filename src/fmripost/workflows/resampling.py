@@ -234,7 +234,7 @@ def init_bold_resample_wf(
     outputnode = pe.Node(niu.IdentityInterface(fields=['bold', 'bold_mask']), name='outputnode')
 
     coreg_xfms = list(run_inputs.coreg_chain or ()) if plan.kind != 'func' else []
-    anat2std = [plan.anat2std] if plan.kind == 'template' else []
+    anat_chain, anat_inverse = plan.anat_chain if plan.kind != 'func' else ((), ())
 
     resample = pe.Node(
         NiPostResample(
@@ -251,8 +251,9 @@ def init_bold_resample_wf(
     if coreg_xfms:
         resample.inputs.coreg_xfms = coreg_xfms
 
-    if anat2std:
-        resample.inputs.anat2std_xfm = anat2std[0]
+    if anat_chain:
+        resample.inputs.anat2target_xfms = list(anat_chain)
+        resample.inputs.anat2target_inverse = list(anat_inverse)
 
     sdc = (
         ' No susceptibility distortion correction was applied, as *fMRIPrep* '
@@ -270,8 +271,9 @@ def init_bold_resample_wf(
         NiPostResampleImage(in_file=run_inputs.bold_mask, order=0),
         name='resample_mask',
     )
-    if coreg_xfms or anat2std:
-        resample_mask.inputs.transforms = coreg_xfms + anat2std
+    if coreg_xfms or anat_chain:
+        resample_mask.inputs.transforms = coreg_xfms + list(anat_chain)
+        resample_mask.inputs.inverse = [False] * len(coreg_xfms) + list(anat_inverse)
 
     if target.keep_native:
         from niworkflows.interfaces.nibabel import GenerateSamplingReference
@@ -304,10 +306,15 @@ def init_bold_resample_wf(
     ])  # fmt:skip
 
     target_name = 'its BOLD reference' if plan.kind == 'func' else plan.key
+    templateflow = ''
+    if set(anat_chain) - set(run_inputs.anat_xfms) - set(run_inputs.anat2std.values()):
+        templateflow = " and TemplateFlow's template-to-template transforms"
+
     workflow.__desc__ = (
         f'The BOLD series was resampled to {target_name} in a single step with *nipost* '
         f'{_nipost_version()}, '
-        f"combining {_chain_description(plan.kind)} with *fMRIPrep*'s transforms.{sdc}\n"
+        f"combining {_chain_description(plan.kind)} with *fMRIPrep*'s transforms"
+        f'{templateflow}.{sdc}\n'
     )
     return workflow
 
