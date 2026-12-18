@@ -114,6 +114,70 @@ space:
           suffix: mask
           extension: [.nii.gz, .nii]
 
+# Preprocessed BOLD on the surfaces of one surface space, one file per hemisphere.
+# fMRIPrep writes no "desc" and no brain mask for these. The density is selected from
+# the file names, as for "cifti" below; fMRIPrep names fsaverage outputs by their
+# FreeSurfer names (e.g., "fsaverage5"), without a density.
+surface_space:
+  queries:
+    bold:
+      entities:
+        - datatype: func
+          echo: null
+          space: "{space}"
+          cohort: "{cohort}"
+          hemi: [L, R]
+          desc: null
+          suffix: bold
+          extension: .func.gii
+      multi: true
+
+# The cortical surfaces, registration spheres and cortex mask that fMRIPrep (sMRIPrep)
+# writes, one file per hemisphere. Collected only when a surface space is requested.
+# The space, cohort and density of each file are read from its name, since
+# nipreps.json can't query "density".
+surfaces:
+  queries:
+    # fsnative white, pial and midthickness surfaces, in the anatomical reference's
+    # world coordinates
+    native:
+      entities:
+        - datatype: anat
+          hemi: [L, R]
+          space: null
+          desc: null
+          suffix: [white, pial, midthickness]
+          extension: .surf.gii
+      multi: true
+    cortex_mask:
+      entities:
+        - datatype: anat
+          hemi: [L, R]
+          space: null
+          desc: cortex
+          suffix: mask
+          extension: .label.gii
+      multi: true
+    # Registration spheres, e.g., space-fsLR_desc-msmsulc
+    spheres:
+      entities:
+        - datatype: anat
+          hemi: [L, R]
+          desc: [reg, msmsulc]
+          suffix: sphere
+          extension: .surf.gii
+      multi: true
+    # Surfaces resampled to a template's vertices, e.g., space-fsLR_den-32k (written
+    # with --cifti-output); fsnative surfaces also match and are skipped
+    resampled:
+      entities:
+        - datatype: anat
+          hemi: [L, R]
+          desc: null
+          suffix: [white, pial, midthickness]
+          extension: .surf.gii
+      multi: true
+
 # fMRIPrep's CIFTI dense time series (--cifti-output), at every grayordinate density.
 # It is only collected when a grayordinate density is requested (--cifti-output),
 # and only used when fMRIPrep wrote it: it is never generated.
