@@ -563,16 +563,93 @@ def test_plan_surfaces_goodvoxels(templateflow, caplog):
     assert 'sampled without one' in caplog.text
 
 
-def test_template_sphere_spaces():
-    """TemplateFlow's sphere spaces, from its local index (nothing is downloaded)."""
+def test_template_sphere_spaces(monkeypatch):
+    """The spaces of TemplateFlow's spheres, and which desc each uses."""
+    from templateflow import api
+
+    listing = [
+        '/tf/tpl-X/tpl-X_hemi-L_den-1k_desc-std_sphere.surf.gii',
+        '/tf/tpl-X/tpl-X_hemi-L_den-1k_sphere.surf.gii',
+        '/tf/tpl-X/tpl-X_space-fsaverage_hemi-L_den-1k_desc-reg_sphere.surf.gii',
+        '/tf/tpl-X/tpl-X_space-fsLR_hemi-L_den-1k_desc-reg_sphere.surf.gii',
+        '/tf/tpl-X/tpl-X_space-fsLR_hemi-L_den-1k_sphere.surf.gii',
+    ]
+    queries = []
+
+    def ls(**query):
+        queries.append(query)
+        return listing
+
+    monkeypatch.setattr(api, 'ls', ls)
     planning._template_sphere_spaces.cache_clear()
-    # Without a desc wins over fsaverage's desc-std
-    assert dict(planning._template_sphere_spaces('fsaverage', None, '164k')) == {None: None}
-    assert dict(planning._template_sphere_spaces('dhcpAsym', '42', '41k')) == {'fsaverage': 'reg'}
-    assert dict(planning._template_sphere_spaces('fsLR', None, '32k')) == {
-        None: None,
-        'fsaverage': None,
+    try:
+        # desc-std is skipped; no desc wins over desc-reg, whichever is listed first
+        assert dict(planning._template_sphere_spaces('X', '1', '1k')) == {
+            None: None,
+            'fsaverage': 'reg',
+            'fsLR': None,
+        }
+        listing.reverse()
+        assert dict(planning._template_sphere_spaces('X', None, '1k')) == {
+            None: None,
+            'fsaverage': 'reg',
+            'fsLR': None,
+        }
+    finally:
+        planning._template_sphere_spaces.cache_clear()
+
+    assert queries[0]['cohort'] == '1'
+    assert 'cohort' not in queries[1]
+
+
+def test_fetch_template_sphere(monkeypatch):
+    from templateflow import api
+
+    found = {'L': ['/tf/L.surf.gii'], 'R': '/tf/R.surf.gii'}
+    queries = []
+
+    def get(**query):
+        queries.append(query)
+        return found[query['hemi']]
+
+    monkeypatch.setattr(api, 'get', get)
+    assert planning._fetch_template_sphere('X', '1', 'fsLR', None, '1k') == {
+        'L': '/tf/L.surf.gii',
+        'R': '/tf/R.surf.gii',
     }
+    assert queries[0] == {
+        'template': 'X',
+        'space': 'fsLR',
+        'density': '1k',
+        'desc': None,
+        'hemi': 'L',
+        'suffix': 'sphere',
+        'extension': '.surf.gii',
+        'cohort': '1',
+    }
+
+    found['R'] = []
+    with pytest.raises(FileNotFoundError, match='TemplateFlow has 0 hemi-R spheres of X'):
+        planning._fetch_template_sphere('X', None, None, None, '1k')
+
+
+@pytest.mark.parametrize(
+    ('run_msmsulc', 'spheres', 'expected'),
+    [
+        # Only MSMSulc's fsLR sphere, but fMRIPrep's records say it didn't run
+        (False, ['fsLR:desc-msmsulc'], {}),
+        # A space with no reg sphere is skipped
+        (None, ['fsaverage:desc-other', 'onavg:desc-reg'], {('onavg', None): 'onavg:desc-reg'}),
+        # A sphere with a cohort
+        (None, ['dhcp:cohort-42:desc-reg'], {('dhcp', '42'): 'dhcp:cohort-42:desc-reg'}),
+    ],
+)
+def test_subject_spheres(run_msmsulc, spheres, expected):
+    run_inputs = _run_inputs(
+        surfaces={'spheres': {key: _pair(key) for key in spheres}},
+        fmriprep_settings={'run_msmsulc': run_msmsulc},
+    )
+    assert planning._subject_spheres(run_inputs) == expected
 
 
 def test_topological_errors():
