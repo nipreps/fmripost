@@ -131,8 +131,11 @@ class SpacePlan:
     #:   fMRIPrep's echo-combination weights, resampled to the target;
     #: - ``'boldref'`` (multi-echo, without raw echoes): the combined series in the BOLD
     #:   reference (:attr:`boldref_bold`, or fMRIPrep's echoes combined there with the
-    #:   weights), resampled to the target. The data are interpolated twice.
-    source: Literal['single', 'echoes', 'boldref'] = 'single'
+    #:   weights), resampled to the target. The data are interpolated twice;
+    #: - ``'input'``: a series or map in the BOLD reference that the caller provides,
+    #:   such as a tool's denoised series or a derived map, resampled to the target
+    #:   (``plan_run(from_boldref=True)``).
+    source: Literal['single', 'echoes', 'boldref', 'input'] = 'single'
     #: fMRIPrep's combined series in the BOLD reference (``source='boldref'``), or
     #: ``None`` to combine fMRIPrep's echoes there
     boldref_bold: str | None = None
@@ -284,10 +287,10 @@ class RunPlan:
         Generated surfaces and CIFTI files are made from other plans' series
         (``depends_on``), which need the raw series only if they are generated too.
         Multi-echo spaces made in the BOLD reference (``source='boldref'``) are made from
-        fMRIPrep's outputs.
+        fMRIPrep's outputs, and ``source='input'`` spaces from the caller's.
         """
         return any(
-            plan.kind not in ('surface', 'cifti') and plan.source != 'boldref'
+            plan.kind not in ('surface', 'cifti') and plan.source not in ('boldref', 'input')
             for plan in self.generated
         )
 
@@ -498,6 +501,7 @@ def plan_run(
     force_resample: bool = False,
     ignore_goodvoxels: bool = False,
     cifti_density: str | None = None,
+    from_boldref: bool = False,
 ) -> RunPlan:
     """Decide, for each output space, whether to collect or generate the run's BOLD series.
 
@@ -566,6 +570,13 @@ def plan_run(
         resolution (:data:`~.collect.CIFTI_SOURCES`), added as internal plans if not
         requested; fsLR's medial-wall labels and the HCP atlas are downloaded here.
         Its plan, keyed like ``fsLR:den-91k``, comes last.
+    from_boldref
+        Plan every space to be made from a series or map in the BOLD reference that the
+        caller provides (``source='input'``), such as a tool's denoised series or a
+        derived map (see :func:`~fmripost.workflows.maps.init_map_to_spaces_wf`).
+        Nothing is collected, and only the coregistration, the chain to each target,
+        the grids, and the surfaces, spheres and atlases are needed; ``has_raw_bold``
+        and ``multi_echo`` don't matter.
 
     Raises
     ------
@@ -575,6 +586,8 @@ def plan_run(
 
     """
     multi_echo = multi_echo or run_inputs.multi_echo
+    # Nothing fMRIPrep wrote is the caller's series
+    force_resample = force_resample or from_boldref
     requested = {}
     for space, spec in spaces:
         space, spec = canonical_reference(space, spec)
@@ -638,6 +651,7 @@ def plan_run(
             has_raw_bold=has_raw_bold,
             multi_echo=multi_echo,
             force_resample=force_resample,
+            from_boldref=from_boldref,
         )
         if missing:
             failures[key] = missing
@@ -713,11 +727,13 @@ def plan_run(
             _target_cifti_atlas(plans, plan)
 
     if failures:
-        reason = (
-            'resampling was forced'
-            if force_resample
-            else 'fMRIPrep did not write their preprocessed BOLD series and brain mask'
-        )
+        if from_boldref:
+            reason = 'they are made from a series in the BOLD reference'
+        elif force_resample:
+            reason = 'resampling was forced'
+        else:
+            reason = 'fMRIPrep did not write their preprocessed BOLD series and brain mask'
+
         details = '\n'.join(
             f'- {key}: missing {", ".join(failures[key])}' for key in order if key in failures
         )
@@ -837,10 +853,11 @@ def _plan_volume(
     has_raw_bold: bool,
     multi_echo: bool,
     force_resample: bool,
+    from_boldref: bool = False,
 ) -> tuple[SpacePlan | None, list[str]]:
     """Plan one volumetric space, or list what its generation misses."""
     collected = run_inputs.preproc.get(reference_key(space, spec), {})
-    if not force_resample and collected.get('bold') and collected.get('mask'):
+    if not (force_resample or from_boldref) and collected.get('bold') and collected.get('mask'):
         plan = SpacePlan(
             space=space,
             spec=spec,
@@ -853,7 +870,17 @@ def _plan_volume(
         return plan, []
 
     source, boldref_bold = 'single', None
-    if not multi_echo:
+    if from_boldref:
+        source = 'input'
+        missing = _missing_for_generation(
+            run_inputs,
+            space,
+            spec,
+            kind,
+            has_raw_bold,
+            source='input',
+        )
+    elif not multi_echo:
         missing = _missing_for_generation(run_inputs, space, spec, kind, has_raw_bold)
     else:
         source, boldref_bold, missing = _multi_echo_route(
@@ -1189,16 +1216,18 @@ def anat_aliases(run_inputs: RunInputs) -> dict[str, str]:
 def find_anat_chain(
     run_inputs: RunInputs,
     target: str,
+    source: str | None = None,
 ) -> tuple[tuple[str, ...], tuple[bool, ...]]:
     """Find the transforms from the space the coregistration ends in to ``target``.
 
     The chain starts where the run's coregistration ends
     (:attr:`~.collect.RunInputs.coreg_target`), so ``[hmc, *coreg_chain, *chain]``
-    always connects. It is searched among fMRIPrep's anatomical transforms
-    (:attr:`~.collect.RunInputs.anat_xfms`) with :func:`nipost.find_transform_chain`,
-    which adds TemplateFlow's template-to-template transforms (and downloads the ones
-    it uses) when fMRIPrep's alone don't reach ``target``. ``anat`` and the anatomical
-    reference's modality are the same space (see :func:`anat_aliases`).
+    always connects, or at ``source`` when given. It is searched among fMRIPrep's
+    anatomical transforms (:attr:`~.collect.RunInputs.anat_xfms`) with
+    :func:`nipost.find_transform_chain`, which adds TemplateFlow's template-to-template
+    transforms (and downloads the ones it uses) when fMRIPrep's alone don't reach
+    ``target``. ``anat`` and the anatomical reference's modality are the same space
+    (see :func:`anat_aliases`).
 
     Inputs without ``anat_xfms``, such as those built by hand, use the direct
     anatomical-to-template transform in ``anat2std``, as before fMRIPost 0.4.
@@ -1210,12 +1239,15 @@ def find_anat_chain(
     target
         The space to reach: a template, as :func:`~.collect.template_key` writes it
         (e.g., ``MNIPediatricAsym+1``), or an anatomical space (``T1w``, ``T2w``).
+    source
+        The space to start from, named like ``target``, instead of where the
+        coregistration ends: for an image made in a template or anatomical space.
 
     Returns
     -------
     chain, inverse
         The transforms, in nipost order, and whether each is inverted. Both are empty
-        when the coregistration already ends in ``target``.
+        when the chain starts in ``target``.
 
     Raises
     ------
@@ -1230,16 +1262,24 @@ def find_anat_chain(
     from nipost import find_transform_chain
 
     aliases = anat_aliases(run_inputs)
-    if not run_inputs.anat_xfms:
+    anatomical = ('anat', 'T1w', 'T2w')
+    # anat2std starts in the anatomical reference, so only a source naming it can use it
+    from_reference = source in (None, 'anat', run_inputs.anat_ref)
+    if not run_inputs.anat_xfms and from_reference:
         if target in run_inputs.anat2std:
             return (run_inputs.anat2std[target],), (False,)
 
-        if target in ('anat', 'T1w', 'T2w'):
+        if target in anatomical:
             return (), ()
 
         raise ValueError(f'no transform from the anatomical reference to {target}')
 
-    source = run_inputs.coreg_target
+    if source is not None:
+        if aliases.get(source, source) == aliases.get(target, target):
+            return (), ()
+    else:
+        source = run_inputs.coreg_target
+
     if source is None:
         last = Path(run_inputs.coreg_chain[-1]).name if run_inputs.coreg_chain else None
         raise ValueError(
@@ -1308,13 +1348,14 @@ def _missing_for_generation(
     spec: dict,
     kind: str,
     has_raw_bold: bool,
-    source: Literal['single', 'echoes', 'boldref'] = 'single',
+    source: Literal['single', 'echoes', 'boldref', 'input'] = 'single',
 ) -> list[str]:
     """List what generating a space misses, by the route of :attr:`SpacePlan.source`.
 
     The ``'boldref'`` route starts from fMRIPrep's BOLD reference, where head motion
     and distortion are already corrected: it needs fMRIPrep's combined series there,
-    or its echoes and echo-combination weights.
+    or its echoes and echo-combination weights. The ``'input'`` route starts from the
+    caller's series there, so it needs neither, nor fMRIPrep's brain mask.
     """
     required = []
     if source == 'boldref':
@@ -1326,7 +1367,7 @@ def _missing_for_generation(
             'weights'
         )
         required.append((description, combined or echoes))
-    else:
+    elif source != 'input':
         required += [
             ('raw BOLD series', has_raw_bold),
             ('head-motion transforms', run_inputs.hmc),
@@ -1338,8 +1379,10 @@ def _missing_for_generation(
             ("fMRIPrep's echo-combination weights", run_inputs.echo_weights),
         ]
 
-    required.append(('boldref-space brain mask', run_inputs.bold_mask))
-    if run_inputs.fmap_id and source != 'boldref':
+    if source != 'input':
+        required.append(('boldref-space brain mask', run_inputs.bold_mask))
+
+    if run_inputs.fmap_id and source not in ('boldref', 'input'):
         required += [
             (
                 f'coefficients of fieldmap {run_inputs.fmap_id}',

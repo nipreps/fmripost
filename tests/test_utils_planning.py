@@ -1869,3 +1869,93 @@ def test_plan_chain_failures():
     run_inputs = _run_inputs(coreg_chain=('c.txt',), anat_xfms=(_xfm('T1w', 'MNI152NLin6Asym'),))
     with pytest.raises(ValueError, match="coregistration chain's target space is unknown"):
         plan_run(run_inputs, [], has_raw_bold=True)
+
+
+def test_find_anat_chain_from_source():
+    """A chain can start in a template, e.g. for a map made there."""
+    xfms = [_xfm('T1w', 'MNI152NLin6Asym'), _xfm('MNI152NLin6Asym', 'T1w')]
+    run_inputs = _chain_inputs('T1w', xfms)
+    chain, inverse = planning.find_anat_chain(run_inputs, 'T1w', source='MNI152NLin6Asym')
+    assert chain == (_xfm('MNI152NLin6Asym', 'T1w'),)
+    assert inverse == (False,)
+
+    # The same space, also by alias
+    assert planning.find_anat_chain(run_inputs, 'T1w', source='anat') == ((), ())
+
+    # Without fMRIPrep's transforms, a source naming the anatomical reference uses
+    # anat2std, which starts there
+    hand_built = _run_inputs(anat2std={'MNI152NLin6Asym': 'anat2mni6.h5'})
+    for source in ('T1w', 'anat'):
+        assert planning.find_anat_chain(hand_built, 'MNI152NLin6Asym', source=source) == (
+            ('anat2mni6.h5',),
+            (False,),
+        )
+
+    t2w_only = _run_inputs(
+        anat2std={'MNI152NLin6Asym': 'anat2mni6.h5'},
+        anat={'t2w_preproc': 'T2w.nii.gz', 'mask': 'T2w_mask.nii.gz'},
+    )
+    assert planning.find_anat_chain(t2w_only, 'MNI152NLin6Asym', source='T2w') == (
+        ('anat2mni6.h5',),
+        (False,),
+    )
+
+
+@pytest.mark.parametrize(
+    ('anat', 'source'),
+    [
+        ({'t1w_preproc': 'T1w.nii.gz', 'mask': 'T1w_mask.nii.gz'}, 'T2w'),
+        ({'t2w_preproc': 'T2w.nii.gz', 'mask': 'T2w_mask.nii.gz'}, 'T1w'),
+    ],
+)
+def test_find_anat_chain_other_modality(anat, source):
+    """A map in the other modality doesn't use anat2std, which starts in the reference."""
+    hand_built = _run_inputs(
+        coreg_chain=_coreg('T1w'),
+        anat2std={'MNI152NLin6Asym': 'anat2mni6.h5'},
+        anat=anat,
+    )
+    with pytest.raises(ValueError, match=source):
+        planning.find_anat_chain(hand_built, 'MNI152NLin6Asym', source=source)
+
+
+def test_plan_from_boldref(templateflow, cifti_files):
+    """Every space is generated from the caller's series, and nothing is collected."""
+    run_inputs = _run_inputs(
+        surfaces=SURFACES,
+        preproc=_preproc('MNI152NLin6Asym:res-2', 'func'),
+        cifti='bold.dtseries.nii',
+        hmc=None,
+        bold_mask=None,
+        fmap_id='fmap0',
+    )
+    plan = plan_run(
+        run_inputs,
+        [MNI6, ('func', {}), ('fsLR', {'den': '32k'})],
+        processing_space=('func', {}),
+        has_raw_bold=False,
+        multi_echo=True,
+        cifti_density='91k',
+        from_boldref=True,
+    )
+    by_key = {space.key: space for space in plan.spaces}
+    assert {space.action for space in plan.spaces} == {'generate'}
+    for key in ('MNI152NLin6Asym:res-2', 'func', 'anat'):
+        assert by_key[key].source == 'input'
+
+    assert by_key['MNI152NLin6Asym:res-2'].anat2target == ('anat2mni6.h5',)
+    assert by_key['MNI152NLin6Asym:res-2'].target_image == 'dseg.nii.gz'
+    assert by_key['fsLR:den-32k'].depends_on == ('anat',)
+    assert by_key['fsLR:den-91k'].depends_on == ('fsLR:den-32k', 'MNI152NLin6Asym:res-2')
+    assert not plan.needs_raw
+
+
+def test_plan_from_boldref_failures():
+    run_inputs = _run_inputs(coreg_chain=None, boldrefs={})
+    with pytest.raises(ValueError, match='made from a series in the BOLD reference') as error:
+        plan_run(run_inputs, [MNI6], has_raw_bold=False, from_boldref=True)
+
+    message = str(error.value)
+    assert 'coregistration transforms' in message
+    assert 'raw BOLD series' not in message
+    assert 'brain mask' not in message

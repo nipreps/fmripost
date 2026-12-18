@@ -24,6 +24,8 @@ Workflows
 
 .. automodule:: fmripost.workflows.surfaces
 
+.. automodule:: fmripost.workflows.maps
+
 **********
 Interfaces
 **********
@@ -31,6 +33,8 @@ Interfaces
 .. automodule:: fmripost.interfaces.nipost
 
 .. automodule:: fmripost.interfaces.echoes
+
+.. automodule:: fmripost.interfaces.cifti
 
 .. automodule:: fmripost.interfaces.afni
    :members:
