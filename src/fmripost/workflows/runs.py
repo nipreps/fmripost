@@ -155,6 +155,13 @@ def init_space_buffers(
     """
     from nipype.interfaces import utility as niu
 
+    from_input = [space_plan.key for space_plan in plan.generated if space_plan.source == 'input']
+    if from_input:
+        raise ValueError(
+            f'{", ".join(from_input)} are made from a series the caller provides '
+            "(plan_run(from_boldref=True)); resample it with the tool's own workflow."
+        )
+
     buffers = {}
     for space_plan in plan.spaces:
         buffers[space_plan.key] = pe.Node(

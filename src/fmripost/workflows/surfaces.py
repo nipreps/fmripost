@@ -83,6 +83,7 @@ def init_bold_surface_wf(
     omp_nthreads: int = 1,
     mem_gb: float = 1.0,
     name: str | None = None,
+    data: str = 'BOLD series',
 ):
     """Sample the series in the anatomical reference onto one surface space.
 
@@ -94,6 +95,8 @@ def init_bold_surface_wf(
         The run's collected derivatives, with fMRIPrep's surfaces.
     mem_gb
         Size of the series in the anatomical reference, in GB.
+    data
+        What is sampled, for the methods text (e.g., ``'BOLD series'``, ``'delay map'``).
 
     Inputs
     ------
@@ -133,7 +136,7 @@ def init_bold_surface_wf(
     if plan.space == 'fsnative':
         workflow.connect([(vol_surf_wf, outputnode, [('outputnode.bold_fsnative', 'bold_gifti')])])
         workflow.__desc__ = (
-            "The BOLD series in the anatomical reference was sampled onto the subject's "
+            f"The {data} in the anatomical reference was sampled onto the subject's "
             'native surfaces with the "ribbon-constrained" method of the Connectome '
             f'Workbench, and dilated by 10 mm.{goodvoxels} The data were therefore '
             'interpolated twice. *fMRIPrep* samples fsnative outputs with FreeSurfer '
@@ -173,7 +176,7 @@ def init_bold_surface_wf(
 
     template = plan.space + (f' (cohort {plan.spec["cohort"]})' if 'cohort' in plan.spec else '')
     workflow.__desc__ = (
-        "The BOLD series in the anatomical reference was sampled onto the subject's "
+        f"The {data} in the anatomical reference was sampled onto the subject's "
         'native surfaces with the "ribbon-constrained" method of the Connectome '
         f'Workbench, dilated by 10 mm, and resampled to {template} ({density} vertices '
         'per hemisphere) with adaptive barycentric, area-corrected interpolation between '
@@ -188,12 +191,13 @@ def init_bold_cifti_wf(
     plan: SpacePlan,
     surface_plan: SpacePlan,
     run_inputs: RunInputs,
-    repetition_time: float,
+    repetition_time: float | None,
     omp_nthreads: int = 1,
     mem_gb: float = 1.0,
     name: str | None = None,
+    data: str = 'BOLD series',
 ):
-    """Make the CIFTI dense time series of a run.
+    """Make the CIFTI dense time series of a run, or the dense scalar file of a map.
 
     The cortex is sampled onto fsLR as fMRIPrep samples it for its CIFTI outputs: from
     the series in the anatomical reference, masked with fMRIPrep's cortex mask, and
@@ -206,6 +210,11 @@ def init_bold_cifti_wf(
         The generated CIFTI plan.
     surface_plan
         The fsLR surface plan the CIFTI plan depends on.
+    repetition_time
+        The series' repetition time, or ``None`` for a map, which is written as a dense
+        scalar file (``.dscalar.nii``) with one entry per volume.
+    data
+        What is sampled, for the methods text (e.g., ``'BOLD series'``, ``'delay map'``).
 
     Inputs
     ------
@@ -219,7 +228,7 @@ def init_bold_cifti_wf(
     Outputs
     -------
     bold_cifti
-        The dense time series.
+        The dense time series, or the dense scalar file of a map.
     cifti_metadata
         Its sidecar.
 
@@ -257,7 +266,7 @@ def init_bold_cifti_wf(
         workflow.connect([(inputnode, grayords_wf, [('bold_fsLR', 'inputnode.bold_fsLR')])])
         workflow.__desc__ = (
             f'*Grayordinates* files [@hcppipelines] with {density} samples were made from '
-            f"*fMRIPrep*'s fsLR surface series and the MNI152NLin6Asym series.\n"
+            f"*fMRIPrep*'s fsLR surface series and the MNI152NLin6Asym {data}.\n"
         )
         return workflow
 
@@ -304,11 +313,11 @@ def init_bold_cifti_wf(
     )
     workflow.__desc__ = (
         f'*Grayordinates* files [@hcppipelines] with {density} samples were made as '
-        '*fMRIPrep* makes them: the BOLD series in the anatomical reference was sampled '
+        f'*fMRIPrep* makes them: the {data} in the anatomical reference was sampled '
         f'onto the native surfaces ("ribbon-constrained"{goodvoxels} then dilated by '
         "10 mm), masked with *fMRIPrep*'s cortex mask, and resampled to fsLR "
         f"between *fMRIPrep*'s {surface_plan.subject_sphere} registration sphere and "
-        "TemplateFlow's; subcortical data came from the MNI152NLin6Asym series.\n"
+        f"TemplateFlow's; subcortical data came from the MNI152NLin6Asym {data}.\n"
     )
     return workflow
 
@@ -702,7 +711,7 @@ def init_bold_fsLR_resampling_wf(  # noqa: N802
 def init_bold_grayords_wf(
     *,
     grayord_density: str,
-    repetition_time: float,
+    repetition_time: float | None,
     atlas: str,
     mem_gb: float,
     name: str = 'bold_grayords_wf',
@@ -713,6 +722,9 @@ def init_bold_grayords_wf(
     which only resamples the volume when its shape differs from the atlas's, the
     volume's grid is checked against ``atlas`` (:func:`check_cifti_grid`), so a volume
     of the right shape on another grid can't be combined wrongly.
+
+    Without ``repetition_time``, the inputs are maps, and a dense scalar file is
+    written instead (:class:`~fmripost.interfaces.cifti.GenerateCiftiScalar`).
 
     Inputs
     ------
@@ -748,15 +760,20 @@ def init_bold_grayords_wf(
         mem_gb=DEFAULT_MEMORY_MIN_GB,
     )
     check_grid.inputs.atlas = atlas
-    gen_cifti = pe.Node(
-        GenerateCifti(TR=repetition_time, grayordinates=grayord_density),
-        name='gen_cifti',
-        mem_gb=mem_gb,
-    )
+    if repetition_time is None:
+        from fmripost.interfaces.cifti import GenerateCiftiScalar
+
+        interface = GenerateCiftiScalar(grayordinates=grayord_density)
+        volume_field, surface_field = 'in_file', 'surface_maps'
+    else:
+        interface = GenerateCifti(TR=repetition_time, grayordinates=grayord_density)
+        volume_field, surface_field = 'bold_file', 'surface_bolds'
+
+    gen_cifti = pe.Node(interface, name='gen_cifti', mem_gb=mem_gb)
     workflow.connect([
         (inputnode, check_grid, [('bold_std', 'bold_file')]),
-        (check_grid, gen_cifti, [('bold_file', 'bold_file')]),
-        (inputnode, gen_cifti, [('bold_fsLR', 'surface_bolds')]),
+        (check_grid, gen_cifti, [('bold_file', volume_field)]),
+        (inputnode, gen_cifti, [('bold_fsLR', surface_field)]),
         (gen_cifti, outputnode, [
             ('out_file', 'cifti_bold'),
             ('out_metadata', 'cifti_metadata'),
