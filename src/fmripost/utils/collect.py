@@ -56,6 +56,14 @@ ANAT_LABELS = ('anat', 'T1w', 'T2w')
 #: fMRIPrep ``workflow`` settings collected into ``RunInputs.fmriprep_settings``
 FMRIPREP_SETTINGS = ('run_msmsulc', 'project_goodvoxels')
 
+#: For each grayordinate density, the references a CIFTI dense time series is made
+#: from: the fsLR surfaces and MNI152NLin6Asym at the HCP atlas resolution, as
+#: niworkflows' ``GenerateCifti`` uses them
+CIFTI_SOURCES = {
+    '91k': (('fsLR', {'den': '32k'}), ('MNI152NLin6Asym', {'res': '2'})),
+    '170k': (('fsLR', {'den': '59k'}), ('MNI152NLin6Asym', {'res': '6'})),
+}
+
 # BIDS labels are alphanumeric; '+' joins a template and its cohort (MNIInfant+2)
 _FROM = re.compile(r'(?:^|_)from-([A-Za-z0-9+]+)_')
 _TO = re.compile(r'(?:^|_)to-([A-Za-z0-9+]+)_')
@@ -467,8 +475,8 @@ def collect_run(
         (``fmriprep_settings``).
     cifti_density
         Grayordinate density (``91k`` or ``170k``) of the CIFTI dense time series to
-        collect; ``None`` collects none. With a density, fMRIPrep's surface settings
-        are read too.
+        collect; ``None`` collects none. With a density, what a CIFTI file is made from
+        (:data:`CIFTI_SOURCES`) is collected as well, as references.
     filters
         BIDS filters; only run-identifying entities are applied.
     anat_extra
@@ -487,6 +495,10 @@ def collect_run(
     """
     entities = run_entities(bold_file, filters)
     references = _unique_references([processing_space, *required_references, *references])
+    if cifti_density in CIFTI_SOURCES:
+        # What a CIFTI dense time series is made from, when fMRIPrep wrote none
+        references = _unique_references([*references, *CIFTI_SOURCES[cifti_density]])
+
     with_surfaces = any(_is_surface(space, spec) for space, spec in references)
     if with_surfaces:
         # Generated surfaces are sampled from the series in the anatomical reference

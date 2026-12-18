@@ -31,8 +31,19 @@ def test_surface_plans_not_built_yet():
     surface = SpacePlan('fsLR', {'den': '32k'}, 'collect', 'surface', bold=bold)
     assert space_sources(surface, bold_file='bold.nii.gz', run_inputs=None) == list(bold.values())
 
-    plan = RunPlan(spaces=(surface,), processing_key='fsLR:den-32k')
-    with pytest.raises(NotImplementedError, match='not built yet: fsLR:den-32k'):
+    assert surface.entities == {'space': 'fsLR', 'den': '32k'}
+
+    cifti = SpacePlan('fsLR', {'den': '91k'}, 'collect', 'cifti', bold='bold.dtseries.nii')
+    assert space_sources(cifti, bold_file='bold.nii.gz', run_inputs=None) == ['bold.dtseries.nii']
+
+    volume = SpacePlan('T1w', {}, 'collect', 'anat', bold='bold.nii.gz', mask='mask.nii.gz')
+    assert space_sources(volume, bold_file='raw.nii.gz', run_inputs=None) == [
+        'bold.nii.gz',
+        'mask.nii.gz',
+    ]
+
+    plan = RunPlan(spaces=(surface, cifti), processing_key='fsLR:den-32k')
+    with pytest.raises(NotImplementedError, match='not built yet: fsLR:den-32k, fsLR:den-91k'):
         init_space_buffers(
             None,
             plan=plan,
