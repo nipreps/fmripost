@@ -149,10 +149,10 @@ def init_space_buffers(
 
     from fmripost.workflows.resampling import init_bold_minimal_wf
 
-    surfaces = [space_plan.key for space_plan in plan.spaces if space_plan.kind == 'surface']
-    if surfaces:
+    unbuilt = [space.key for space in plan.spaces if space.kind in ('surface', 'cifti')]
+    if unbuilt:
         raise NotImplementedError(
-            f'Surface outputs can be planned but not built yet: {", ".join(surfaces)}.'
+            f'Surface and CIFTI outputs can be planned but not built yet: {", ".join(unbuilt)}.'
         )
 
     buffers = {}
@@ -374,6 +374,9 @@ def space_sources(space_plan, *, bold_file, run_inputs):
     and every transform applied to them.
     """
     if space_plan.action == 'collect':
+        if space_plan.kind == 'cifti':
+            return [space_plan.bold]
+
         if space_plan.kind == 'surface':
             return [space_plan.bold['L'], space_plan.bold['R']]
 

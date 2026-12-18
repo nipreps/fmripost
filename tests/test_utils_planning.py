@@ -652,6 +652,157 @@ def test_subject_spheres(run_msmsulc, spheres, expected):
     assert planning._subject_spheres(run_inputs) == expected
 
 
+CIFTI_FILES = {'dparc': _pair('dparc.label.gii'), 'dseg': 'dseg.nii.gz'}
+
+
+@pytest.fixture
+def cifti_files(monkeypatch):
+    """Replace fetching the CIFTI TemplateFlow files; record the densities fetched."""
+    fetched = []
+
+    def fetch(density):
+        fetched.append(density)
+        return CIFTI_FILES
+
+    monkeypatch.setattr(planning, '_fetch_cifti_files', fetch)
+    return fetched
+
+
+def test_plan_cifti_collected(cifti_files):
+    run_inputs = _run_inputs(cifti='bold.dtseries.nii', preproc=_preproc('MNI152NLin6Asym:res-2'))
+    plan = plan_run(run_inputs, [MNI6], has_raw_bold=False, cifti_density='91k')
+
+    *_, cifti = plan.spaces
+    assert (cifti.key, cifti.action, cifti.kind) == ('fsLR:den-91k', 'collect', 'cifti')
+    assert cifti.bold == 'bold.dtseries.nii'
+    assert cifti.entities == {'space': 'fsLR', 'den': '91k'}
+    assert cifti in plan.outputs
+    # Nothing it would be made from is planned or fetched
+    assert [space.key for space in plan.spaces] == ['MNI152NLin6Asym:res-2', 'fsLR:den-91k']
+    assert cifti_files == []
+
+
+@pytest.mark.parametrize('force_resample', [False, True])
+def test_plan_cifti_generated(templateflow, cifti_files, force_resample):
+    """Made from an internal fsLR surface and the MNI152NLin6Asym series."""
+    cifti = 'bold.dtseries.nii' if force_resample else None
+    run_inputs = _run_inputs(surfaces=SURFACES, cifti=cifti)
+    plan = plan_run(
+        run_inputs,
+        [MNI6],
+        has_raw_bold=True,
+        cifti_density='91k',
+        force_resample=force_resample,
+    )
+    by_key = {space.key: space for space in plan.spaces}
+
+    cifti = by_key['fsLR:den-91k']
+    assert (cifti.action, cifti.kind) == ('generate', 'cifti')
+    assert cifti.depends_on == ('fsLR:den-32k', 'MNI152NLin6Asym:res-2')
+    assert cifti.template_files == CIFTI_FILES
+    assert cifti_files == ['91k']
+    assert by_key['fsLR:den-32k'].internal
+    assert by_key['fsLR:den-32k'].depends_on == ('anat',)
+    assert [space.key for space in plan.outputs] == ['MNI152NLin6Asym:res-2', 'fsLR:den-91k']
+
+    ordered = [space.key for space in plan.topological()]
+    assert ordered.index('anat') < ordered.index('fsLR:den-32k') < ordered.index('fsLR:den-91k')
+    assert ordered[-1] == 'fsLR:den-91k'
+
+
+def test_plan_cifti_from_collected_sources(cifti_files):
+    """fMRIPrep's fsLR surfaces and MNI152NLin6Asym series need no raw BOLD."""
+    preproc = {
+        **_preproc('MNI152NLin6Asym:res-6'),
+        'fsLR:den-59k': {'bold': _pair('space-fsLR_den-59k_bold.func.gii')},
+    }
+    run_inputs = _run_inputs(preproc=preproc)
+    plan = plan_run(
+        run_inputs,
+        [],
+        processing_space=('MNI152NLin6Asym', {'res': '6'}),
+        has_raw_bold=False,
+        cifti_density='170k',
+    )
+    by_key = {space.key: space for space in plan.spaces}
+
+    assert by_key['fsLR:den-170k'].depends_on == ('fsLR:den-59k', 'MNI152NLin6Asym:res-6')
+    assert by_key['fsLR:den-59k'].action == 'collect'
+    assert 'anat' not in by_key
+    assert not plan.needs_raw
+
+
+def test_plan_cifti_failures(cifti_files, monkeypatch):
+    # No surfaces: the fsLR source fails, and so does the CIFTI file
+    with pytest.raises(ValueError, match='Cannot generate') as excinfo:
+        plan_run(_run_inputs(), [MNI6], has_raw_bold=True, cifti_density='91k')
+
+    message = str(excinfo.value)
+    assert "- fsLR:den-32k: missing fMRIPrep's white surfaces" in message
+    assert (
+        '- fsLR:den-91k: missing the fsLR:den-32k series the CIFTI file is made from'
+    ) in message
+
+    def missing(density):
+        raise FileNotFoundError('TemplateFlow has 0 HCP atlases of MNI152NLin6Asym res-02')
+
+    monkeypatch.setattr(planning, '_fetch_cifti_files', missing)
+    run_inputs = _run_inputs(
+        preproc={
+            **_preproc('MNI152NLin6Asym:res-2'),
+            'fsLR:den-32k': {'bold': _pair('bold.func.gii')},
+        },
+    )
+    with pytest.raises(ValueError, match='fsLR:den-91k: missing TemplateFlow has 0 HCP'):
+        plan_run(run_inputs, [MNI6], has_raw_bold=False, cifti_density='91k')
+
+    with pytest.raises(ValueError, match="Unknown grayordinate density '32k'"):
+        plan_run(run_inputs, [MNI6], has_raw_bold=False, cifti_density='32k')
+
+
+@pytest.mark.parametrize(
+    ('density', 'resolution', 'surface_density'),
+    [('91k', '02', '32k'), ('170k', '06', '59k')],
+)
+def test_fetch_cifti_files(monkeypatch, density, resolution, surface_density):
+    """The queries are GenerateCifti's."""
+    from templateflow import api
+
+    queries = []
+
+    def get(template, **query):
+        queries.append((template, query))
+        if query['suffix'] == 'dseg':
+            return '/tf/dseg.nii.gz'
+
+        return [f'/tf/hemi-{query["hemi"]}_dparc.label.gii']
+
+    monkeypatch.setattr(api, 'get', get)
+    assert planning._fetch_cifti_files(density) == {
+        'dparc': {'L': '/tf/hemi-L_dparc.label.gii', 'R': '/tf/hemi-R_dparc.label.gii'},
+        'dseg': '/tf/dseg.nii.gz',
+    }
+    assert queries == [
+        *(
+            (
+                'fsLR',
+                {
+                    'density': surface_density,
+                    'hemi': hemi,
+                    'desc': 'nomedialwall',
+                    'suffix': 'dparc',
+                },
+            )
+            for hemi in ('L', 'R')
+        ),
+        ('MNI152NLin6Asym', {'suffix': 'dseg', 'atlas': 'HCP', 'resolution': resolution}),
+    ]
+
+    monkeypatch.setattr(api, 'get', lambda template, **query: [])
+    with pytest.raises(FileNotFoundError, match='has 0 hemi-L medial-wall labels of fsLR'):
+        planning._fetch_cifti_files(density)
+
+
 def test_topological_errors():
     surface = planning.SpacePlan('fsnative', {}, 'generate', 'surface', depends_on=('anat',))
     with pytest.raises(ValueError, match='depends on anat, which is not planned'):

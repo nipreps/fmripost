@@ -763,6 +763,27 @@ def test_collect_run_surfaces(tmp_path):
     assert inputs.as_dict()['surfaces']['spheres']['fsLR:desc-msmsulc']['L']
 
 
+def test_collect_run_cifti_sources(tmp_path):
+    """With a grayordinate density, what a CIFTI file is made from is collected."""
+    func = [
+        *FUNC_MINIMAL,
+        *_surface_bold('fsLR', '32k'),
+        {**RUN, 'space': 'MNI152NLin6Asym', 'res': '2', 'desc': 'preproc', 'suffix': 'bold'},
+        {**RUN, 'space': 'MNI152NLin6Asym', 'res': '2', 'desc': 'brain', 'suffix': 'mask'},
+    ]
+    root = _make(tmp_path, 'cifti', {'01': {'anat': ANAT + ANAT_SURFACES, 'func': func}})
+
+    inputs = collect_run(
+        _raw(),
+        fmriprep_dirs=[root],
+        processing_space=('func', {}),
+        cifti_density='91k',
+    )
+    assert set(inputs.preproc) >= {'fsLR:den-32k', 'MNI152NLin6Asym:res-2'}
+    assert set(inputs.surfaces) >= {'white', 'pial', 'midthickness', 'spheres'}
+    assert 'MNI152NLin6Asym' in inputs.anat2std
+
+
 def test_collect_run_surfaces_anat_series(tmp_path):
     """With surface spaces, the series surfaces are sampled from is collected too."""
     func = [

@@ -36,6 +36,7 @@ from pathlib import Path, PurePosixPath
 from typing import Literal
 
 from fmripost.utils.collect import (
+    CIFTI_SOURCES,
     RUN_ENTITIES,
     RunInputs,
     canonical_reference,
@@ -81,8 +82,13 @@ FUNC_SPACES = ('func', 'run', 'bold', 'boldref')
 #: Nonstandard surface spaces: the subject's own cortical surfaces
 SURFACE_SPACES = ('fsnative',)
 
-#: Kinds of output space; each decides the transform chain and target
-SpaceKind = Literal['template', 'anat', 'func', 'surface']
+#: Kinds of output space; each decides the transform chain and target. ``'cifti'`` is
+#: a CIFTI dense time series, made from other plans (see :func:`plan_run`).
+SpaceKind = Literal['template', 'anat', 'func', 'surface', 'cifti']
+
+#: For each grayordinate density, the HCP atlas resolution (TemplateFlow's
+#: ``resolution``) and fsLR density of the files ``GenerateCifti`` fetches
+_CIFTI_FILES = {'91k': ('02', '32k'), '170k': ('06', '59k')}
 
 _NSS_COLUMN = re.compile(r'non_steady_state_outlier\d+')
 _DENSITY = re.compile(r'_den-([a-zA-Z0-9]+)_')
@@ -98,14 +104,14 @@ class SpacePlan:
     spec: dict
     #: ``'collect'`` fMRIPrep's outputs, or ``'generate'`` them from the raw BOLD
     action: Literal['collect', 'generate']
-    #: ``'template'``, ``'anat'``, ``'func'`` or ``'surface'``; decides the transform
-    #: chain and target (see :func:`space_kind`)
+    #: ``'template'``, ``'anat'``, ``'func'``, ``'surface'`` or ``'cifti'``; decides
+    #: the transform chain and target (see :func:`space_kind`)
     kind: SpaceKind
     #: Planned only because the pipeline needs it (see :mod:`~.processing`);
     #: not written as an output
     internal: bool = False
     #: Collected preprocessed BOLD (``action == 'collect'``). For a surface space, a
-    #: ``{'L': path, 'R': path}`` pair.
+    #: ``{'L': path, 'R': path}`` pair; for CIFTI, the dense time series.
     bold: str | dict | None = None
     #: Collected brain mask (``action == 'collect'``)
     mask: str | None = None
@@ -125,6 +131,8 @@ class SpacePlan:
     depends_on: tuple[str, ...] = ()
     #: TemplateFlow files resolved during planning (spheres, CIFTI atlases), by role.
     #: A generated template surface has ``sphere``, a ``{'L': path, 'R': path}`` pair.
+    #: A generated CIFTI plan has ``dparc`` (fsLR's medial-wall labels, an L/R pair)
+    #: and ``dseg`` (MNI152NLin6Asym's HCP subcortical atlas).
     template_files: dict = dataclasses.field(default_factory=dict)
     #: The subject's registration sphere a generated template surface is resampled
     #: with, as keyed in ``RunInputs.surfaces['spheres']`` (e.g., ``fsLR:desc-msmsulc``)
@@ -167,7 +175,17 @@ class SpacePlan:
 
     @property
     def entities(self) -> dict:
-        """BIDS entities of the space's outputs (see :func:`output_entities`)."""
+        """BIDS entities of the space's outputs (see :func:`output_entities`).
+
+        A CIFTI dense time series is named by its grayordinate density:
+
+        >>> SpacePlan('fsLR', {'den': '91k'}, 'collect', 'cifti').entities
+        {'space': 'fsLR', 'den': '91k'}
+
+        """
+        if self.kind == 'cifti':
+            return {'space': self.space, 'den': str(self.spec['den'])}
+
         return output_entities(self.space, self.spec)
 
 
@@ -251,10 +269,10 @@ class RunPlan:
     def needs_raw(self) -> bool:
         """Whether the raw BOLD series and its metadata are needed.
 
-        Generated surfaces are sampled from another plan's series (``depends_on``),
-        which needs the raw series only if it is generated too.
+        Generated surfaces and CIFTI files are made from other plans' series
+        (``depends_on``), which need the raw series only if they are generated too.
         """
-        return any(plan.kind != 'surface' for plan in self.generated)
+        return any(plan.kind not in ('surface', 'cifti') for plan in self.generated)
 
     def topological(self) -> tuple[SpacePlan, ...]:
         """Return the plans with every plan after the plans it depends on.
@@ -462,6 +480,7 @@ def plan_run(
     multi_echo: bool = False,
     force_resample: bool = False,
     ignore_goodvoxels: bool = False,
+    cifti_density: str | None = None,
 ) -> RunPlan:
     """Decide, for each output space, whether to collect or generate the run's BOLD series.
 
@@ -515,12 +534,20 @@ def plan_run(
     ignore_goodvoxels
         Sample generated surfaces without fMRIPrep's good-voxels mask
         (``--ignore goodvoxels``).
+    cifti_density
+        Grayordinate density (``91k`` or ``170k``) of a CIFTI dense time series to
+        plan (``--cifti-output``), or ``None``. It is collected when fMRIPrep wrote it
+        (``RunInputs.cifti``) and ``force_resample`` isn't set. Otherwise it is made
+        from an fsLR surface plan and an MNI152NLin6Asym plan at the HCP atlas
+        resolution (:data:`~.collect.CIFTI_SOURCES`), added as internal plans if not
+        requested; fsLR's medial-wall labels and the HCP atlas are downloaded here.
+        Its plan, keyed like ``fsLR:den-91k``, comes last.
 
     Raises
     ------
     ValueError
-        If any space can be neither collected nor generated. The message lists every
-        such space and what it misses.
+        If any space can be neither collected nor generated (the message lists every
+        such space and what it misses), or ``cifti_density`` is unknown.
 
     """
     requested = {}
@@ -536,6 +563,26 @@ def plan_run(
         if key not in requested:
             requested[key] = (space, spec)
             internal.add(key)
+
+    # A CIFTI file fMRIPrep didn't write is made from an fsLR surface and an
+    # MNI152NLin6Asym series, planned like the others
+    cifti_key = None
+    collect_cifti = False
+    if cifti_density:
+        if cifti_density not in CIFTI_SOURCES:
+            raise ValueError(
+                f'Unknown grayordinate density {cifti_density!r}; '
+                f'choose from {", ".join(CIFTI_SOURCES)}.'
+            )
+
+        cifti_key = reference_key('fsLR', {'den': cifti_density})
+        collect_cifti = bool(run_inputs.cifti) and not force_resample
+        if not collect_cifti:
+            for space, spec in CIFTI_SOURCES[cifti_density]:
+                key = reference_key(space, spec)
+                if key not in requested:
+                    requested[key] = (space, spec)
+                    internal.add(key)
 
     surfaces = [key for key, reference in requested.items() if space_kind(*reference) == 'surface']
     collected_surfaces = [key for key in surfaces if _has_surface_bold(run_inputs, key)]
@@ -630,6 +677,15 @@ def plan_run(
             'good-voxels mask for this run; the surfaces are sampled without one.'
         )
 
+    order = list(requested)
+    if cifti_key:
+        order.append(cifti_key)
+        plan, missing = _plan_cifti(run_inputs, cifti_density, collect_cifti, failures)
+        if missing:
+            failures[cifti_key] = missing
+        else:
+            plans[cifti_key] = plan
+
     if failures:
         reason = (
             'resampling was forced'
@@ -637,7 +693,7 @@ def plan_run(
             else 'fMRIPrep did not write their preprocessed BOLD series and brain mask'
         )
         details = '\n'.join(
-            f'- {key}: missing {", ".join(failures[key])}' for key in requested if key in failures
+            f'- {key}: missing {", ".join(failures[key])}' for key in order if key in failures
         )
         raise ValueError(
             f'Cannot generate these output spaces for {run_inputs.bold_file} '
@@ -645,9 +701,92 @@ def plan_run(
         )
 
     return RunPlan(
-        spaces=tuple(plans[key] for key in requested if key in plans),
+        spaces=tuple(plans[key] for key in order if key in plans),
         processing_key=processing_key,
     )
+
+
+def _plan_cifti(
+    run_inputs: RunInputs,
+    density: str,
+    collect: bool,
+    failures: Mapping[str, list[str]],
+) -> tuple[SpacePlan | None, list[str]]:
+    """Plan the CIFTI dense time series, or list what its generation misses.
+
+    ``failures`` are the other plans' failures, by key: a source that failed is missing.
+    """
+    spec = {'den': density}
+    if collect:
+        return SpacePlan('fsLR', spec, 'collect', 'cifti', bold=run_inputs.cifti), []
+
+    sources = tuple(reference_key(*source) for source in CIFTI_SOURCES[density])
+    missing = [
+        f'the {key} series the CIFTI file is made from' for key in sources if key in failures
+    ]
+    files = {}
+    try:
+        files = _fetch_cifti_files(density)
+    except FileNotFoundError as error:
+        missing.append(str(error))
+
+    if missing:
+        return None, missing
+
+    plan = SpacePlan(
+        'fsLR',
+        spec,
+        'generate',
+        'cifti',
+        depends_on=sources,
+        template_files=files,
+    )
+    return plan, []
+
+
+def _fetch_cifti_files(density: str) -> dict:
+    """Fetch the TemplateFlow files ``GenerateCifti`` uses, with its queries.
+
+    Returns ``dparc``, fsLR's medial-wall labels as an L/R pair, and ``dseg``,
+    MNI152NLin6Asym's HCP subcortical atlas.
+    """
+    from templateflow import api
+
+    resolution, surface_density = _CIFTI_FILES[density]
+    dparc = {
+        hemi: _single_file(
+            api.get(
+                'fsLR',
+                density=surface_density,
+                hemi=hemi,
+                desc='nomedialwall',
+                suffix='dparc',
+            ),
+            f'hemi-{hemi} medial-wall labels of fsLR den-{surface_density}',
+        )
+        for hemi in ('L', 'R')
+    }
+    dseg = _single_file(
+        api.get('MNI152NLin6Asym', suffix='dseg', atlas='HCP', resolution=resolution),
+        f'HCP atlases of MNI152NLin6Asym res-{resolution}',
+    )
+    return {'dparc': dparc, 'dseg': dseg}
+
+
+def _single_file(found, description: str) -> str:
+    """Return the one file a TemplateFlow query found.
+
+    Raises
+    ------
+    FileNotFoundError
+        If the query found no file, or more than one.
+
+    """
+    paths = found if isinstance(found, list) else [found]
+    if len(paths) != 1 or not paths[0]:
+        raise FileNotFoundError(f'TemplateFlow has {len(paths) if found else 0} {description}')
+
+    return str(paths[0])
 
 
 def _plan_volume(
@@ -901,7 +1040,7 @@ def _fetch_template_sphere(
     query = {} if cohort is None else {'cohort': cohort}
     pair = {}
     for hemi in ('L', 'R'):
-        path = api.get(
+        found = api.get(
             template=template,
             space=space,
             density=density,
@@ -911,13 +1050,13 @@ def _fetch_template_sphere(
             extension='.surf.gii',
             **query,
         )
-        paths = path if isinstance(path, list) else [path]
-        if len(paths) != 1 or not paths[0]:
-            raise FileNotFoundError(
-                f'TemplateFlow has {len(paths)} hemi-{hemi} spheres of {template} '
+        pair[hemi] = _single_file(
+            found,
+            (
+                f'hemi-{hemi} spheres of {template} '
                 f'(cohort {cohort}, space {space}, den {density}, desc {desc})'
-            )
-        pair[hemi] = str(paths[0])
+            ),
+        )
 
     return pair
 
