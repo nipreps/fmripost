@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import logging
 import re
 from collections.abc import Callable, Iterable, Sequence
 from functools import cache
@@ -20,6 +21,8 @@ from bids.layout import parse_file_entities
 from nipost.bids import collect_derivatives, collect_fieldmaps, load_spec, sanitize_space
 
 from fmripost.data import load as load_data
+
+LOGGER = logging.getLogger('nipype.workflow')
 
 #: Entities that identify a BOLD run, named as in niworkflows' nipreps.json.
 #: Other entities of the run's file (e.g., ``space``, ``desc``) must not filter
@@ -133,6 +136,31 @@ class RunInputs:
     #: collected with the surfaces or a CIFTI density (see :data:`FMRIPREP_SETTINGS`).
     #: A setting is ``None`` when no configuration records it.
     fmriprep_settings: dict = dataclasses.field(default_factory=dict)
+    #: The raw series of every echo of a multi-echo run, in echo order (from the raw
+    #: dataset; empty for a single-echo run or in derivatives-only mode)
+    raw_echoes: tuple[str, ...] = ()
+    #: fMRIPrep's preprocessed series of every echo, in the BOLD reference, in echo
+    #: order (``--me-output-echos``)
+    echoes: tuple[str, ...] = ()
+    #: The echo-combination weights fMRIPrep wrote in the BOLD reference: one volume
+    #: per echo, in the order of the ``EchoTime`` list of its sidecar
+    echo_weights: str | None = None
+    #: fMRIPrep's T2* map in the BOLD reference, which it writes for multi-echo runs
+    t2star: str | None = None
+
+    @property
+    def multi_echo(self) -> bool:
+        """Whether the run is multi-echo, as its raw data or fMRIPrep's outputs show.
+
+        Examples
+        --------
+        >>> RunInputs(bold_file='bold.nii.gz', entities={}).multi_echo
+        False
+        >>> RunInputs(bold_file='bold.nii.gz', entities={}, t2star='T2starmap.nii.gz').multi_echo
+        True
+
+        """
+        return len(self.raw_echoes) > 1 or len(self.echoes) > 1 or bool(self.t2star)
 
     @property
     def coreg_source(self) -> str | None:
@@ -404,6 +432,22 @@ def run_echoes(bold_file: str | Path) -> list[str]:
     return sorted(echoes | {str(path)})
 
 
+def echo_number(bold_file: str | Path) -> int:
+    """Return the ``echo`` entity of a file as a number, to sort echoes by.
+
+    Examples
+    --------
+    >>> sorted(['sub-01_echo-10_bold.nii.gz', 'sub-01_echo-2_bold.nii.gz'], key=echo_number)
+    ['sub-01_echo-2_bold.nii.gz', 'sub-01_echo-10_bold.nii.gz']
+
+    """
+    match = re.search(r'(?:^|_)echo-([0-9]+)(?=_)', Path(bold_file).name)
+    if match is None:
+        raise ValueError(f'{bold_file} has no numeric echo entity.')
+
+    return int(match.group(1))
+
+
 def collect_runs(
     subject: str,
     *,
@@ -504,6 +548,7 @@ def collect_run(
         # Generated surfaces are sampled from the series in the anatomical reference
         references = _unique_references([*references, ('anat', {})])
 
+    raw_echoes = run_echoes(bold_file)
     merged: dict = {}
     for fmriprep_dir in fmriprep_dirs:
         found = _collect_one(
@@ -513,11 +558,15 @@ def collect_run(
             cifti_density,
             anat_extra=anat_extra,
             with_surfaces=with_surfaces,
+            multi_echo=len(raw_echoes) > 1,
         )
         merged = _merge(merged, found, fmriprep_dir)
 
     if with_surfaces or cifti_density:
         merged['fmriprep_settings'] = _fmriprep_settings(fmriprep_dirs, entities)
+
+    if len(raw_echoes) > 1:
+        merged['raw_echoes'] = tuple(sorted(raw_echoes, key=echo_number))
 
     return RunInputs(bold_file=str(bold_file), entities=entities, **merged)
 
@@ -552,8 +601,11 @@ def _collect_one(
     *,
     anat_extra: bool = False,
     with_surfaces: bool = False,
+    multi_echo: bool = False,
 ) -> dict:
     """Collect every item of :class:`RunInputs` from one dataset, omitting missing ones."""
+    from bids.layout import Query
+
     out: dict = {}
     subject = entities['subject']
     session = entities.get('session')
@@ -618,6 +670,24 @@ def _collect_one(
 
     if 'preproc_sidecars' in extra:
         out['preproc_sidecars'] = tuple(extra['preproc_sidecars'])
+
+    for key in ('echo_weights', 't2star'):
+        if key in extra:
+            out[key] = extra[key]
+
+    echoes = collect_derivatives(
+        fmriprep_dir,
+        spec={'echoes': pipeline['echoes']},
+        entities=entities,
+        params={'echo': Query.ANY},
+    )['echoes'].get('bold', [])
+    if echoes:
+        out['echoes'] = tuple(sorted(echoes, key=echo_number))
+
+    # A multi-echo run whose spaces are generated may be combined in the BOLD
+    # reference, where fMRIPrep's combined series is the average already
+    if multi_echo or echoes or 't2star' in extra:
+        references = _unique_references([*references, ('func', {})])
 
     # Preprocessed BOLD per output reference
     preproc = {}
@@ -1043,7 +1113,11 @@ def _query_anat(
     if images:
         out['anat'] = images
 
-    xfms = _by_name(anat['all_transforms'].get('image', []))
+    xfms = _drop_ambiguous(
+        _by_name(anat['all_transforms'].get('image', [])),
+        templates,
+        fmriprep_dir,
+    )
     if xfms:
         out['anat_xfms'] = xfms
 
@@ -1078,6 +1152,56 @@ def _transform_spaces(path: str) -> tuple[str | None, str | None]:
     name = Path(path).name
     frm, to = _FROM.search(name), _TO.search(name)
     return (frm.group(1) if frm else None), (to.group(1) if to else None)
+
+
+def _drop_ambiguous(
+    xfms: tuple[str, ...],
+    templates: Iterable[str],
+    fmriprep_dir: Path,
+) -> tuple[str, ...]:
+    """Leave out transforms that share their ``(from, to)`` link with another file.
+
+    fMRIPrep writes some links twice, e.g. ``from-orig_to-T1w`` and
+    ``rec-norm_from-orig_to-T1w`` (FreeSurfer's ``orig`` and ``norm`` volumes), and no
+    chain search can tell them apart. They are left out, unless one end of the link is
+    a requested template, where two files are an error (e.g., session- and
+    subject-level transforms).
+
+    Examples
+    --------
+    >>> _drop_ambiguous(
+    ...     (
+    ...         'sub-01_from-T1w_to-MNI152NLin6Asym_mode-image_xfm.h5',
+    ...         'sub-01_from-orig_to-T1w_mode-image_xfm.txt',
+    ...         'sub-01_rec-norm_from-orig_to-T1w_mode-image_xfm.txt',
+    ...     ),
+    ...     ['MNI152NLin6Asym'],
+    ...     'fmriprep',
+    ... )
+    ('sub-01_from-T1w_to-MNI152NLin6Asym_mode-image_xfm.h5',)
+
+    """
+    by_link: dict[tuple[str, str], list[str]] = {}
+    for path in xfms:
+        by_link.setdefault(_transform_spaces(path), []).append(path)
+
+    dropped = set()
+    for (frm, to), paths in by_link.items():
+        if frm is None or to is None or len(paths) < 2:
+            continue
+
+        if {frm, to} & set(templates):
+            raise ValueError(
+                f'More than one transform from {frm} to {to} in {fmriprep_dir}: {", ".join(paths)}'
+            )
+
+        LOGGER.info(
+            f'Leaving out the transforms from {frm} to {to} in {fmriprep_dir}, '
+            f'which more than one file gives: {", ".join(paths)}'
+        )
+        dropped.update(paths)
+
+    return tuple(path for path in xfms if path not in dropped)
 
 
 def _transform_links(xfms: Iterable[str], where: Path | str) -> dict[tuple[str, str], str]:

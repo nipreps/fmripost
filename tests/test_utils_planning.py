@@ -117,23 +117,77 @@ def test_plan_generate_template():
     assert plan.needs_raw
 
 
-def test_plan_multi_echo_collects_only():
-    """A multi-echo run's spaces are collected, never generated from one raw echo."""
+ECHOES = {
+    'raw_echoes': ('echo-1_bold.nii.gz', 'echo-2_bold.nii.gz'),
+    'echoes': ('echo-1_desc-preproc_bold.nii.gz', 'echo-2_desc-preproc_bold.nii.gz'),
+    'echo_weights': 'desc-optcom_weights.nii.gz',
+}
+
+
+def test_plan_multi_echo_collects():
+    """A multi-echo run's spaces are collected when fMRIPrep wrote them."""
     run_inputs = _run_inputs(preproc=_preproc('MNI152NLin6Asym:res-2'))
     plan = plan_run(run_inputs, [MNI6], has_raw_bold=True, multi_echo=True)
     assert plan.processing.action == 'collect'
 
-    with pytest.raises(ValueError, match=r'MNI152NLin2009cAsym: missing single-echo raw BOLD'):
+
+def test_plan_multi_echo_from_echoes():
+    """With the raw echoes and fMRIPrep's weights, each echo is resampled in one step."""
+    run_inputs = _run_inputs(preproc=_preproc('MNI152NLin6Asym:res-2', 'func'), **ECHOES)
+    plan = plan_run(run_inputs, [MNI09], has_raw_bold=True, multi_echo=True)
+
+    mni09 = plan.outputs[0]
+    assert mni09.action == 'generate'
+    assert mni09.source == 'echoes'
+    assert mni09.boldref_bold is None
+    assert plan.needs_raw
+
+
+def test_plan_multi_echo_from_boldref(caplog):
+    """Without the raw echoes, a space is made from the combined series in the boldref."""
+    import logging
+
+    run_inputs = _run_inputs(preproc=_preproc('MNI152NLin6Asym:res-2', 'func'), hmc=None)
+    with caplog.at_level(logging.WARNING, logger='nipype.workflow'):
+        plan = plan_run(run_inputs, [MNI09], has_raw_bold=False, multi_echo=True)
+
+    mni09 = plan.outputs[0]
+    assert mni09.source == 'boldref'
+    assert mni09.boldref_bold == 'func_bold.nii.gz'
+    assert not plan.needs_raw
+    assert 'interpolated twice' in caplog.text
+
+    # Or from fMRIPrep's echoes and weights. The run is multi-echo by its derivatives.
+    run_inputs = _run_inputs(preproc=_preproc('MNI152NLin6Asym:res-2'), **ECHOES)
+    plan = plan_run(run_inputs, [MNI09], has_raw_bold=False)
+    assert plan.outputs[0].source == 'boldref'
+    assert plan.outputs[0].boldref_bold is None
+
+    # Raw echoes without weights fall back to the BOLD reference too
+    run_inputs = _run_inputs(
+        preproc=_preproc('MNI152NLin6Asym:res-2', 'func'),
+        **{**ECHOES, 'echo_weights': None},
+    )
+    plan = plan_run(run_inputs, [MNI09], has_raw_bold=True, multi_echo=True)
+    assert plan.outputs[0].source == 'boldref'
+
+
+def test_plan_multi_echo_fails():
+    """A multi-echo space that neither route can make names what each route misses."""
+    run_inputs = _run_inputs(
+        preproc=_preproc('MNI152NLin6Asym:res-2'),
+        **{**ECHOES, 'echo_weights': None},
+    )
+    with pytest.raises(ValueError, match='MNI152NLin2009cAsym') as error:
         plan_run(run_inputs, [MNI09], has_raw_bold=True, multi_echo=True)
 
-    with pytest.raises(ValueError, match='single-echo raw BOLD'):
-        plan_run(
-            run_inputs,
-            [MNI6],
-            has_raw_bold=True,
-            multi_echo=True,
-            force_resample=True,
-        )
+    message = str(error.value)
+    assert "from the raw echoes: fMRIPrep's echo-combination weights" in message
+    assert "or from fMRIPrep's BOLD reference: fMRIPrep's combined series" in message
+
+    run_inputs = _run_inputs(preproc=_preproc('MNI152NLin6Asym:res-2', 'func'), coreg_chain=None)
+    with pytest.raises(ValueError, match='from the raw echoes: raw echoes'):
+        plan_run(run_inputs, [MNI09], has_raw_bold=True, multi_echo=True)
 
 
 def test_plan_generate_template_with_cohort():

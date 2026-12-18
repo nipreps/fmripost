@@ -141,8 +141,10 @@ def init_space_buffers(
     buffers
         ``IdentityInterface`` nodes with ``bold`` and ``bold_mask``, keyed by space key.
     generation
-        How fMRIPrep's processing was replayed for the generated spaces, or ``None`` if
-        every space was collected.
+        How fMRIPrep's processing was replayed for the spaces generated from the raw
+        data, or ``None`` if none was: every space was collected, or made from
+        fMRIPrep's outputs in the BOLD reference (``source='boldref'``), whose timing
+        fMRIPrep's sidecars describe, as for collected spaces.
 
     """
     from nipype.interfaces import utility as niu
@@ -173,7 +175,21 @@ def init_space_buffers(
             f'{", ".join(space_plan.key for space_plan in collected)}.\n'
         )
 
-    if not plan.generated:
+    single = [space_plan for space_plan in plan.generated if space_plan.source == 'single']
+    from_echoes = [space_plan for space_plan in plan.generated if space_plan.source == 'echoes']
+    from_boldref = [space_plan for space_plan in plan.generated if space_plan.source == 'boldref']
+    if from_boldref:
+        _connect_boldref_spaces(
+            workflow,
+            plans=from_boldref,
+            buffers=buffers,
+            run_inputs=run_inputs,
+            omp_nthreads=omp_nthreads,
+        )
+
+    if not (single or from_echoes):
+        # Made from fMRIPrep's outputs in the BOLD reference, which fMRIPrep already
+        # processed: nothing from the raw data is replayed
         return buffers, None
 
     generation = resolve_generation(
@@ -186,6 +202,20 @@ def init_space_buffers(
         ignore=ignore,
         slice_time_ref=slice_time_ref,
     )
+    if from_echoes:
+        _connect_echo_spaces(
+            workflow,
+            plans=from_echoes,
+            buffers=buffers,
+            generation=generation,
+            metadata=metadata,
+            run_inputs=run_inputs,
+            omp_nthreads=omp_nthreads,
+        )
+
+    if not single:
+        return buffers, generation
+
     bold_minimal_wf = init_bold_minimal_wf(
         bold_file=bold_file,
         metadata=metadata,
@@ -193,7 +223,7 @@ def init_space_buffers(
         stc_skip_vols=generation.stc_skip_vols,
     )
     absorb_desc(workflow, bold_minimal_wf)
-    for space_plan in plan.generated:
+    for space_plan in single:
         bold_resample_wf = init_generate_wf(
             plan=space_plan,
             generation=generation,
@@ -214,6 +244,159 @@ def init_space_buffers(
         ])  # fmt:skip
 
     return buffers, generation
+
+
+def _connect_echo_spaces(
+    workflow,
+    *,
+    plans,
+    buffers,
+    generation,
+    metadata,
+    run_inputs,
+    omp_nthreads,
+):
+    """Generate multi-echo spaces from the raw echoes (``source='echoes'``).
+
+    Each echo is validated and slice-timing corrected once, and resampled to each space
+    in one step; the echoes are combined there with fMRIPrep's weights.
+    """
+    from nipype.interfaces import utility as niu
+
+    from fmripost.interfaces.echoes import check_echo_weights, read_echo_time
+    from fmripost.workflows.echoes import _combine_mem_gb, init_echo_combine_wf
+    from fmripost.workflows.resampling import get_target_grid, init_bold_minimal_wf
+
+    echoes = list(run_inputs.raw_echoes)
+    volumes = check_echo_weights(
+        run_inputs.echo_weights,
+        [read_echo_time(echo) for echo in echoes],
+    )
+    minimal_wfs = []
+    for index, echo in enumerate(echoes, start=1):
+        minimal_wf = init_bold_minimal_wf(
+            bold_file=echo,
+            metadata=metadata,
+            stc=generation.stc,
+            stc_skip_vols=generation.stc_skip_vols,
+            name=f'bold_minimal_echo{index}_wf',
+        )
+        minimal_wfs.append(minimal_wf)
+
+    # Every echo is processed alike: describe it once
+    absorb_desc(workflow, minimal_wfs[0])
+    for minimal_wf in minimal_wfs[1:]:
+        minimal_wf.__desc__ = ''
+
+    for space_plan in plans:
+        slug = space_slug(space_plan)
+        target = get_target_grid(space_plan, run_inputs)
+        merge = pe.Node(niu.Merge(len(echoes)), name=f'merge_echoes_{slug}')
+        echo_wfs = []
+        for index, (echo, minimal_wf) in enumerate(zip(echoes, minimal_wfs, strict=True), 1):
+            echo_wf = init_generate_wf(
+                plan=space_plan,
+                generation=generation,
+                bold_file=echo,
+                metadata=metadata,
+                run_inputs=run_inputs,
+                omp_nthreads=omp_nthreads,
+                name=f'bold_{slug}_echo{index}_wf',
+            )
+            echo_wfs.append(echo_wf)
+            workflow.connect([
+                (minimal_wf, echo_wf, [('outputnode.bold_minimal', 'inputnode.bold_minimal')]),
+                (echo_wf, merge, [('outputnode.bold', f'in{index}')]),
+            ])  # fmt:skip
+
+        absorb_desc(workflow, echo_wfs[0])
+        for echo_wf in echo_wfs[1:]:
+            echo_wf.__desc__ = ''
+
+        combine_wf = init_echo_combine_wf(
+            n_echoes=len(echoes),
+            weights_file=run_inputs.echo_weights,
+            weight_volumes=volumes,
+            run_inputs=run_inputs,
+            plan=space_plan,
+            target=target,
+            mem_gb=_combine_mem_gb(
+                (*target_shape(target, run_inputs.boldrefs.get('run')), _nvols(echoes[0]))
+            ),
+            name=f'echo_combine_{slug}_wf',
+        )
+        absorb_desc(workflow, combine_wf)
+        workflow.connect([
+            (merge, combine_wf, [('out', 'inputnode.echo_bold')]),
+            (echo_wfs[0], combine_wf, [('outputnode.bold_mask', 'inputnode.bold_mask')]),
+            (combine_wf, buffers[space_plan.key], [
+                ('outputnode.bold', 'bold'),
+                ('outputnode.bold_mask', 'bold_mask'),
+            ]),
+        ])  # fmt:skip
+
+
+def _connect_boldref_spaces(workflow, *, plans, buffers, run_inputs, omp_nthreads):
+    """Generate multi-echo spaces from the BOLD reference (``source='boldref'``).
+
+    fMRIPrep's combined series there is resampled to each space, or, without one, its
+    echoes are combined there with its weights first.
+    """
+    import nibabel as nb
+
+    from fmripost.interfaces.echoes import check_echo_weights, read_echo_time
+    from fmripost.interfaces.nipost import estimate_resample_mem_gb
+    from fmripost.workflows.echoes import init_boldref_combine_wf, init_boldref_resample_wf
+    from fmripost.workflows.resampling import get_target_grid
+
+    combine_wf = None
+    if any(space_plan.boldref_bold is None for space_plan in plans):
+        echoes = list(run_inputs.echoes)
+        combine_wf = init_boldref_combine_wf(
+            echoes=echoes,
+            weights_file=run_inputs.echo_weights,
+            weight_volumes=check_echo_weights(
+                run_inputs.echo_weights,
+                [read_echo_time(echo) for echo in echoes],
+            ),
+        )
+        absorb_desc(workflow, combine_wf)
+
+    for space_plan in plans:
+        target = get_target_grid(space_plan, run_inputs)
+        source = space_plan.boldref_bold or run_inputs.echoes[0]
+        resample_wf = init_boldref_resample_wf(
+            run_inputs=run_inputs,
+            plan=space_plan,
+            target=target,
+            omp_nthreads=omp_nthreads,
+            mem_gb=estimate_resample_mem_gb(
+                nb.load(source).shape,
+                target_shape(target, run_inputs.boldrefs.get('run')),
+            ),
+            name=f'boldref_{space_slug(space_plan)}_wf',
+        )
+        absorb_desc(workflow, resample_wf)
+        if space_plan.boldref_bold:
+            resample_wf.inputs.inputnode.bold_boldref = space_plan.boldref_bold
+        else:
+            workflow.connect([
+                (combine_wf, resample_wf, [('outputnode.bold', 'inputnode.bold_boldref')]),
+            ])  # fmt:skip
+
+        workflow.connect([
+            (resample_wf, buffers[space_plan.key], [
+                ('outputnode.bold', 'bold'),
+                ('outputnode.bold_mask', 'bold_mask'),
+            ]),
+        ])  # fmt:skip
+
+
+def _nvols(bold_file) -> int:
+    import nibabel as nb
+
+    shape = nb.load(bold_file).shape
+    return int(shape[3]) if len(shape) > 3 else 1
 
 
 @dataclasses.dataclass(frozen=True)
@@ -313,7 +496,16 @@ def resolve_generation(
     )
 
 
-def init_generate_wf(*, plan, generation, bold_file, metadata, run_inputs, omp_nthreads):
+def init_generate_wf(
+    *,
+    plan,
+    generation,
+    bold_file,
+    metadata,
+    run_inputs,
+    omp_nthreads,
+    name=None,
+):
     """Build the workflow that resamples the raw BOLD series into one space."""
     import nibabel as nb
 
@@ -336,7 +528,7 @@ def init_generate_wf(*, plan, generation, bold_file, metadata, run_inputs, omp_n
         fallback_trt=generation.fallback_trt,
         omp_nthreads=omp_nthreads,
         mem_gb=mem_gb,
-        name=f'bold_{space_slug(plan)}_wf',
+        name=name or f'bold_{space_slug(plan)}_wf',
     )
 
 
@@ -371,7 +563,10 @@ def space_sources(space_plan, *, bold_file, run_inputs):
 
     A collected series comes from fMRIPrep's series and mask in that space. A
     generated series comes from the raw series, fMRIPrep's mask of the BOLD reference,
-    and every transform applied to them.
+    and every transform applied to them. A generated multi-echo series comes from every
+    raw echo and fMRIPrep's echo-combination weights (``source='echoes'``), or from
+    fMRIPrep's combined series or echoes and weights in the BOLD reference
+    (``source='boldref'``).
     """
     if space_plan.action == 'collect':
         if space_plan.kind == 'cifti':
@@ -383,12 +578,24 @@ def space_sources(space_plan, *, bold_file, run_inputs):
         # The series is masked, and reconstructed, with its mask
         return [space_plan.bold, space_plan.mask]
 
-    # fMRIPrep's boldref mask is resampled into each space
-    sources = [bold_file, run_inputs.bold_mask, run_inputs.hmc]
+    static = []
     if space_plan.kind != 'func':
-        sources += list(run_inputs.coreg_chain or ())
-        sources += list(space_plan.anat_chain[0])
+        static = list(run_inputs.coreg_chain or ()) + list(space_plan.anat_chain[0])
 
+    if space_plan.source == 'boldref':
+        if space_plan.boldref_bold:
+            sources = [space_plan.boldref_bold]
+        else:
+            sources = [*run_inputs.echoes, run_inputs.echo_weights]
+
+        return [*sources, run_inputs.bold_mask, *static]
+
+    # fMRIPrep's boldref mask is resampled into each space
+    sources = [bold_file]
+    if space_plan.source == 'echoes':
+        sources = [*run_inputs.raw_echoes, run_inputs.echo_weights]
+
+    sources += [run_inputs.bold_mask, run_inputs.hmc, *static]
     if run_inputs.fmap_id:
         from fmripost.workflows.resampling import _listify
 

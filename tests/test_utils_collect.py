@@ -571,9 +571,10 @@ def test_collect_run_multi_echo(tmp_path):
         *FUNC_FULL_EXTRA,
         # The combined series in the space of the BOLD reference (--output-spaces func)
         {**RUN, 'desc': 'preproc', 'suffix': 'bold', 'metadata': stc},
-        {**RUN, 'suffix': 'T2starmap'},
+        {**RUN, 'space': 'boldref', 'suffix': 'T2starmap'},
+        {**RUN, 'desc': 'optcom', 'suffix': 'weights'},
     ]
-    for echo in (1, 2, 3):
+    for echo in (1, 2, 10):
         func.append({**RUN, 'echo': echo, 'desc': 'preproc', 'suffix': 'bold', 'metadata': stc})
 
     root = _make(tmp_path, 'me', {'01': {'anat': ANAT, 'func': func}})
@@ -586,6 +587,15 @@ def test_collect_run_multi_echo(tmp_path):
 
     assert inputs.entities['run'] == 1
     assert 'echo' not in inputs.entities
+    # fMRIPrep's echoes, in echo order
+    assert _names(inputs.echoes) == [
+        f'sub-01_task-rest_run-1_echo-{echo}_desc-preproc_bold.nii.gz' for echo in (1, 2, 10)
+    ]
+    assert _names(inputs.echo_weights) == 'sub-01_task-rest_run-1_desc-optcom_weights.nii.gz'
+    assert _names(inputs.t2star) == 'sub-01_task-rest_run-1_space-boldref_T2starmap.nii.gz'
+    # The raw run doesn't exist here
+    assert inputs.raw_echoes == ()
+    assert inputs.multi_echo
     assert _names(inputs.preproc) == {
         'MNI152NLin6Asym:res-2': {
             'bold': BOLD_MNI6,
@@ -620,6 +630,68 @@ def test_collect_run_fmriprep25_fieldmap_transform(tmp_path):
     assert _names(inputs.run2fmap) == (
         'sub-01_task-rest_run-1_from-boldref_to-auto00000_mode-image_desc-fmap_xfm.txt'
     )
+
+
+def test_collect_run_raw_echoes(tmp_path):
+    """The raw echoes of a multi-echo run are listed in echo order; one echo is none."""
+    root = _make(tmp_path, 'fmriprep', {'01': {'anat': ANAT, 'func': FUNC_MINIMAL}})
+    raw = tmp_path / 'raw' / 'sub-01' / 'func'
+    raw.mkdir(parents=True)
+    for echo in (1, 2, 10):
+        (raw / f'sub-01_task-rest_run-1_echo-{echo}_bold.nii.gz').write_text('')
+
+    inputs = collect_run(raw / 'sub-01_task-rest_run-1_echo-1_bold.nii.gz', fmriprep_dirs=[root])
+    assert _names(inputs.raw_echoes) == [
+        f'sub-01_task-rest_run-1_echo-{echo}_bold.nii.gz' for echo in (1, 2, 10)
+    ]
+    assert inputs.multi_echo
+    # The raw echoes make the combined series in the BOLD reference worth collecting
+    assert inputs.echoes == ()
+
+    single = raw / 'sub-01_task-rest_run-1_bold.nii.gz'
+    single.write_text('')
+    inputs = collect_run(single, fmriprep_dirs=[root])
+    assert inputs.raw_echoes == ()
+    assert not inputs.multi_echo
+
+
+def test_collect_run_drops_ambiguous_transforms(tmp_path, caplog):
+    """Two files for a link not to a requested template are left out, not an error."""
+    import logging
+
+    anat = [
+        *ANAT,
+        {'from': 'orig', 'to': 'T1w', 'mode': 'image', 'suffix': 'xfm', 'extension': '.txt'},
+        {
+            'rec': 'norm',
+            'from': 'orig',
+            'to': 'T1w',
+            'mode': 'image',
+            'suffix': 'xfm',
+            'extension': '.txt',
+        },
+    ]
+    root = _make(tmp_path, 'orig', {'01': {'anat': anat, 'func': FUNC_MINIMAL}})
+    with caplog.at_level(logging.INFO, logger='nipype.workflow'):
+        inputs = collect_run(_raw(), fmriprep_dirs=[root])
+
+    assert not any('from-orig' in path for path in inputs.anat_xfms)
+    assert 'Leaving out the transforms from orig to T1w' in caplog.text
+
+
+def test_drop_ambiguous():
+    """Files without both ends are kept; two files to a requested template are an error."""
+    from fmripost.utils.collect import _drop_ambiguous
+
+    xfms = (
+        'sub-01_desc-preproc_T1w.nii.gz',
+        'sub-01_desc-other_T1w.nii.gz',
+        'sub-01_from-T1w_to-MNI152NLin6Asym_mode-image_xfm.h5',
+        'sub-01_rec-x_from-T1w_to-MNI152NLin6Asym_mode-image_xfm.h5',
+    )
+    assert _drop_ambiguous(xfms, [], 'fmriprep') == xfms[:2]
+    with pytest.raises(ValueError, match='More than one transform from T1w to MNI152NLin6Asym'):
+        _drop_ambiguous(xfms, ['MNI152NLin6Asym'], 'fmriprep')
 
 
 def test_collect_run_anat_extra(tmp_path):
