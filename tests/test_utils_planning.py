@@ -398,6 +398,13 @@ def test_space_kind_bad_surface(space, spec, message):
     [
         ('fsnative', {}, {'space': 'fsnative'}),
         ('fsLR', {'den': '32k'}, {'space': 'fsLR', 'den': '32k'}),
+        # As fMRIPrep names them: FreeSurfer's names, without a density
+        ('fsaverage', {'den': '10k'}, {'space': 'fsaverage5'}),
+        ('fsaverage', {'den': '41k'}, {'space': 'fsaverage6'}),
+        ('fsaverage', {'den': '164k'}, {'space': 'fsaverage'}),
+        # TemplateFlow's 3k is niworkflows' fsaverage4 (2562), which fMRIPrep never
+        # writes under this density, so it keeps its density
+        ('fsaverage', {'den': '3k'}, {'space': 'fsaverage', 'den': '3k'}),
         (
             'dhcpAsym',
             {'cohort': '40', 'den': '32k'},

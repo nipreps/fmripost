@@ -11,7 +11,7 @@ from __future__ import annotations
 import dataclasses
 import json
 import re
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from functools import cache
 from pathlib import Path
 
@@ -45,6 +45,11 @@ COREG_CHAINS = (
 #: Nonstandard spaces whose BOLD outputs carry no ``space`` entity
 _NO_SPACE_ENTITY = ('func', 'bold', 'boldref', 'run')
 
+#: Hemispheres, in the order every surface file pair lists them
+HEMISPHERES = ('L', 'R')
+
+_DENSITY = re.compile(r'_den-([a-zA-Z0-9]+)_')
+
 
 @dataclasses.dataclass(frozen=True)
 class RunInputs:
@@ -76,7 +81,8 @@ class RunInputs:
     bold_mask: str | None = None
     #: Sidecars of every preprocessed BOLD series of the run
     preproc_sidecars: tuple[str, ...] = ()
-    #: Preprocessed BOLD and mask per output reference (see :func:`reference_key`)
+    #: Preprocessed BOLD and mask per output reference (see :func:`reference_key`).
+    #: For a surface space, only ``bold``, as a ``{'L': path, 'R': path}`` pair.
     preproc: dict = dataclasses.field(default_factory=dict)
     #: Anatomical-to-template transforms, keyed by template (cohort-sanitized)
     anat2std: dict = dataclasses.field(default_factory=dict)
@@ -87,6 +93,15 @@ class RunInputs:
     anat: dict = dataclasses.field(default_factory=dict)
     #: fMRIPrep's CIFTI dense time series, at the requested grayordinate density
     cifti: str | None = None
+    #: fMRIPrep's cortical surfaces, collected only when a surface space is requested.
+    #: Each file is a ``{'L': path, 'R': path}`` pair:
+    #:
+    #: - ``white``, ``pial``, ``midthickness``: fsnative surfaces
+    #: - ``cortex_mask``: fsnative cortex mask
+    #: - ``spheres``: registration spheres, keyed as ``fsLR:desc-msmsulc``
+    #: - ``resampled_surfaces``: surfaces on a template's vertices, keyed as
+    #:   ``fsLR:den-32k``, then by surface (``white``, ``pial``, ``midthickness``)
+    surfaces: dict = dataclasses.field(default_factory=dict)
 
     def as_dict(self) -> dict:
         """Return a JSON-compatible dictionary (tuples become lists), for logging."""
@@ -363,7 +378,9 @@ def collect_run(
         Other references the pipeline always needs, as ``(space, spec)`` pairs.
         Always collected.
     references
-        Output references as ``(space, spec)`` pairs.
+        Output references as ``(space, spec)`` pairs. When any is a surface space
+        (``fsnative``, or a TemplateFlow template with a sphere and a ``den``),
+        fMRIPrep's cortical surfaces and spheres are collected too.
     cifti_density
         Grayordinate density (``91k`` or ``170k``) of the CIFTI dense time series to
         collect; ``None`` collects none.
@@ -377,11 +394,13 @@ def collect_run(
     ------
     ValueError
         If a query matches more than one file, more than one fieldmap applies
-        to the run, more than one coregistration chain is present, or two
-        datasets provide different files for the same item.
+        to the run, more than one coregistration chain is present, two
+        datasets provide different files for the same item, or a surface file
+        is found for only one hemisphere.
     """
     entities = run_entities(bold_file, filters)
     references = _unique_references([processing_space, *required_references, *references])
+    with_surfaces = any(_is_surface(space, spec) for space, spec in references)
 
     merged: dict = {}
     for fmriprep_dir in fmriprep_dirs:
@@ -391,6 +410,7 @@ def collect_run(
             references,
             cifti_density,
             anat_extra=anat_extra,
+            with_surfaces=with_surfaces,
         )
         merged = _merge(merged, found, fmriprep_dir)
 
@@ -412,6 +432,7 @@ def _collect_one(
     cifti_density: str | None = None,
     *,
     anat_extra: bool = False,
+    with_surfaces: bool = False,
 ) -> dict:
     """Collect every item of :class:`RunInputs` from one dataset, omitting missing ones."""
     out: dict = {}
@@ -479,6 +500,13 @@ def _collect_one(
     # Preprocessed BOLD per output reference
     preproc = {}
     for space, spec in references:
+        if _is_surface(space, spec):
+            bold = _collect_surface_bold(fmriprep_dir, entities, space, spec)
+            if bold:
+                preproc[reference_key(space, spec)] = {'bold': bold}
+
+            continue
+
         found = collect_derivatives(
             fmriprep_dir,
             spec={'space': pipeline['space']},
@@ -503,10 +531,209 @@ def _collect_one(
 
     # Anatomical derivatives
     templates = sorted(
-        {template_key(space, spec) for space, spec in references if _is_template(space, spec)}
+        {
+            template_key(space, spec)
+            for space, spec in references
+            if _is_template(space, spec) and not _is_surface(space, spec)
+        }
     )
-    out.update(_collect_anat(fmriprep_dir, subject, session, templates, anat_extra=anat_extra))
+    out.update(
+        _collect_anat(
+            fmriprep_dir,
+            subject,
+            session,
+            templates,
+            anat_extra=anat_extra,
+            with_surfaces=with_surfaces,
+        )
+    )
     return out
+
+
+def _collect_surface_bold(
+    fmriprep_dir: Path,
+    entities: dict,
+    space: str,
+    spec: dict,
+) -> dict | None:
+    """Collect fMRIPrep's preprocessed BOLD on one surface space, as an L/R pair.
+
+    Every spelling fMRIPrep may use for the space is tried (see
+    :func:`_surface_spellings`); finding it under two spellings is an error.
+    """
+    cohort = spec.get('cohort')
+    found = {}
+    for label, density in _surface_spellings(space, spec):
+        files = collect_derivatives(
+            fmriprep_dir,
+            spec={'surface_space': _pipeline_spec()['surface_space']},
+            entities=entities,
+            params={'space': label, 'cohort': None if cohort is None else int(cohort)},
+        )['surface_space'].get('bold', [])
+        files = [path for path in files if _file_density(path) == density]
+        pairs = _by_hemisphere(files, lambda _: 'bold', f'BOLD on {label}')
+        if pairs:
+            found[label if density is None else f'{label}:den-{density}'] = pairs['bold']
+
+    if len(found) > 1:
+        raise ValueError(
+            f'fMRIPrep wrote BOLD on {reference_key(space, spec)} under more than one name '
+            f'in {fmriprep_dir}: {", ".join(found)}'
+        )
+
+    return next(iter(found.values()), None)
+
+
+def _surface_spellings(space: str, spec: dict) -> list[tuple[str, str | None]]:
+    """List the ``(space, den)`` labels fMRIPrep may give a surface space's files.
+
+    fMRIPrep names fsaverage outputs by their FreeSurfer names, without a density.
+    ``den`` is ``None`` when the file name has none.
+
+    Examples
+    --------
+    >>> _surface_spellings('fsaverage', {'den': '10k'})
+    [('fsaverage5', None), ('fsaverage', '10k')]
+    >>> _surface_spellings('fsaverage', {'den': '164k'})
+    [('fsaverage', None), ('fsaverage', '164k')]
+    >>> _surface_spellings('fsLR', {'den': '32k'})
+    [('fsLR', '32k')]
+    >>> _surface_spellings('fsnative', {})
+    [('fsnative', None)]
+
+    """
+    density = spec.get('den')
+    spellings = [(space, None if density is None else str(density))]
+    legacy = fsaverage_name(space, spec)
+    if legacy:
+        spellings.insert(0, (legacy, None))
+
+    return spellings
+
+
+def fsaverage_name(space: str, spec: dict) -> str | None:
+    """Return the FreeSurfer name of an fsaverage space, which fMRIPrep's files use.
+
+    ``None`` for other spaces, and for densities niworkflows has no FreeSurfer name for,
+    such as TemplateFlow's ``3k`` (niworkflows calls fsaverage4 ``2562``).
+
+    Examples
+    --------
+    >>> fsaverage_name('fsaverage', {'den': '10k'})
+    'fsaverage5'
+    >>> fsaverage_name('fsaverage', {'den': '164k'})
+    'fsaverage'
+    >>> fsaverage_name('fsaverage', {'den': '3k'}) is None
+    True
+    >>> fsaverage_name('fsLR', {'den': '32k'}) is None
+    True
+
+    """
+    from niworkflows.utils.spaces import FSAVERAGE_LEGACY
+
+    if space != 'fsaverage':
+        return None
+
+    return FSAVERAGE_LEGACY.get(str(spec.get('den')))
+
+
+def _file_density(path: str) -> str | None:
+    """Return the ``den`` entity of a file name, which nipreps.json can't parse.
+
+    Examples
+    --------
+    >>> _file_density('sub-01_hemi-L_space-fsLR_den-32k_bold.func.gii')
+    '32k'
+    >>> _file_density('sub-01_hemi-L_space-fsaverage5_bold.func.gii') is None
+    True
+
+    """
+    match = _DENSITY.search(f'_{Path(path).name.split(".")[0]}_')
+    return match.group(1) if match else None
+
+
+def _by_hemisphere(
+    files: Iterable[str],
+    key: Callable[[dict], str | None],
+    what: str,
+) -> dict[str, dict[str, str]]:
+    """Group surface files into ``{'L': path, 'R': path}`` pairs.
+
+    ``key`` maps a file's entities (with ``den``) to the pair it belongs to, or to
+    ``None`` to skip the file. A pair missing a hemisphere, or with two files for
+    one hemisphere, is an error.
+
+    Examples
+    --------
+    >>> pairs = _by_hemisphere(
+    ...     ['/d/sub-01_hemi-R_white.surf.gii', '/d/sub-01_hemi-L_white.surf.gii'],
+    ...     lambda entities: entities['suffix'],
+    ...     'surface',
+    ... )
+    >>> pairs['white']
+    {'L': '/d/sub-01_hemi-L_white.surf.gii', 'R': '/d/sub-01_hemi-R_white.surf.gii'}
+
+    """
+    pairs: dict[str, dict[str, str]] = {}
+    for path in sorted(files):
+        entities = parse_file_entities(str(path))
+        entities['den'] = _file_density(path)
+        name = key(entities)
+        if name is None:
+            continue
+
+        pair = pairs.setdefault(name, {})
+        hemi = entities.get('hemi')
+        if hemi in pair:
+            raise ValueError(
+                f'More than one {what} ({name}) for hemi-{hemi}: {pair[hemi]}, {path}'
+            )
+
+        pair[hemi] = str(path)
+
+    for name, pair in pairs.items():
+        if sorted(pair) != sorted(HEMISPHERES):
+            found = ', '.join(pair.values())
+            raise ValueError(f'The {what} ({name}) is missing a hemisphere; found only {found}')
+
+        pairs[name] = {hemi: pair[hemi] for hemi in HEMISPHERES}
+
+    return pairs
+
+
+def _surface_files(found: dict) -> dict:
+    """Arrange the files of the ``surfaces`` query group into ``RunInputs.surfaces``."""
+    out = dict(_by_hemisphere(found.get('native', []), lambda e: e['suffix'], 'surface'))
+    out.update(_by_hemisphere(found.get('cortex_mask', []), lambda _: 'cortex_mask', 'mask'))
+
+    def sphere_key(entities):
+        return reference_key(entities['space'], _spec_of(entities, 'cohort', 'desc'))
+
+    spheres = _by_hemisphere(found.get('spheres', []), sphere_key, 'registration sphere')
+    if spheres:
+        out['spheres'] = spheres
+
+    by_template: dict[str, list[str]] = {}
+    for path in found.get('resampled', []):
+        entities = parse_file_entities(str(path))
+        if entities.get('space'):
+            entities['den'] = _file_density(path)
+            template = reference_key(entities['space'], _spec_of(entities, 'cohort', 'den'))
+            by_template.setdefault(template, []).append(path)
+
+    resampled = {
+        template: _by_hemisphere(paths, lambda e: e['suffix'], f'{template} surface')
+        for template, paths in sorted(by_template.items())
+    }
+    if resampled:
+        out['resampled_surfaces'] = resampled
+
+    return out
+
+
+def _spec_of(entities: dict, *names: str) -> dict:
+    """Return the named entities that are set, as strings, for :func:`reference_key`."""
+    return {name: str(entities[name]) for name in names if entities.get(name) is not None}
 
 
 def _select_density(files: Iterable[str], density: str) -> str | None:
@@ -597,6 +824,26 @@ def _is_template(space: str, spec: dict) -> bool:
     return Reference(space, dict(spec)).standard
 
 
+def _is_surface(space: str, spec: dict) -> bool:
+    """Return whether a reference is a surface space (niworkflows' 2D references).
+
+    Examples
+    --------
+    >>> _is_surface('fsnative', {})
+    True
+    >>> _is_surface('fsLR', {'den': '32k'})
+    True
+    >>> _is_surface('MNI152NLin6Asym', {'res': '2'})
+    False
+    >>> _is_surface('func', {})
+    False
+
+    """
+    from niworkflows.utils.spaces import Reference
+
+    return Reference(space, dict(spec)).dim == 2
+
+
 def _collect_anat(
     fmriprep_dir: Path,
     subject: str,
@@ -604,6 +851,7 @@ def _collect_anat(
     templates: list[str],
     *,
     anat_extra: bool = False,
+    with_surfaces: bool = False,
 ) -> dict:
     """Collect anatomical derivatives for a run.
 
@@ -617,6 +865,7 @@ def _collect_anat(
             {'subject': subject, 'session': None},
             templates,
             anat_extra=anat_extra,
+            with_surfaces=with_surfaces,
         )
 
     found = _query_anat(
@@ -624,6 +873,7 @@ def _collect_anat(
         {'subject': subject, 'session': [session, None]},
         templates,
         anat_extra=anat_extra,
+        with_surfaces=with_surfaces,
     )
     if found:
         return found
@@ -638,6 +888,7 @@ def _collect_anat(
             {'subject': subject, 'session': other},
             templates,
             anat_extra=anat_extra,
+            with_surfaces=with_surfaces,
         ):
             candidates[other] = other_found
 
@@ -656,6 +907,7 @@ def _query_anat(
     templates: list[str],
     *,
     anat_extra: bool = False,
+    with_surfaces: bool = False,
 ) -> dict:
     spec = {
         'images': _nipost_spec('anat')['images'],
@@ -663,6 +915,9 @@ def _query_anat(
     }
     if anat_extra:
         spec['anat_extra'] = _pipeline_spec()['anat_extra']
+
+    if with_surfaces:
+        spec['surfaces'] = _pipeline_spec()['surfaces']
 
     anat = collect_derivatives(
         fmriprep_dir,
@@ -691,6 +946,10 @@ def _query_anat(
     if std2anat:
         out['std2anat'] = std2anat
 
+    surfaces = _surface_files(anat.get('surfaces', {}))
+    if surfaces:
+        out['surfaces'] = surfaces
+
     return out
 
 
@@ -705,6 +964,7 @@ def _merge(merged: dict, found: dict, fmriprep_dir: Path) -> dict:
     Single files (e.g., ``hmc``, ``confounds``) must be the same file in every dataset
     that has them, since nothing says which of two would be right. Items keyed by
     output reference, template, or role are merged per key, under the same rule.
+    In ``surfaces``, the spheres and resampled surfaces are merged per space too.
     ``preproc_sidecars`` are combined, in dataset order: each dataset holds the
     sidecars of the spaces it resampled to, and
     :func:`~fmripost.utils.planning.resolve_stc` requires them all to agree.
@@ -719,6 +979,16 @@ def _merge(merged: dict, found: dict, fmriprep_dir: Path) -> dict:
             out[key] = tuple(dict.fromkeys([*out[key], *value]))
             continue
 
+        if key == 'surfaces':
+            out[key] = _merge_keyed(
+                out[key],
+                value,
+                key,
+                fmriprep_dir,
+                nested=('spheres', 'resampled_surfaces'),
+            )
+            continue
+
         if isinstance(value, dict) and key in (
             'preproc',
             'anat2std',
@@ -726,15 +996,7 @@ def _merge(merged: dict, found: dict, fmriprep_dir: Path) -> dict:
             'anat',
             'boldrefs',
         ):
-            combined = dict(out[key])
-            for subkey, subvalue in value.items():
-                if subkey in combined and combined[subkey] != subvalue:
-                    raise ValueError(
-                        f'Conflicting derivatives for {key}[{subkey!r}]: '
-                        f'{combined[subkey]} and {subvalue} (from {fmriprep_dir})'
-                    )
-                combined[subkey] = subvalue
-            out[key] = combined
+            out[key] = _merge_keyed(out[key], value, key, fmriprep_dir)
             continue
 
         if out[key] != value:
@@ -742,3 +1004,31 @@ def _merge(merged: dict, found: dict, fmriprep_dir: Path) -> dict:
                 f'Conflicting derivatives for {key}: {out[key]} and {value} (from {fmriprep_dir})'
             )
     return out
+
+
+def _merge_keyed(
+    merged: dict,
+    found: dict,
+    key: str,
+    fmriprep_dir: Path,
+    nested: Sequence[str] = (),
+) -> dict:
+    """Merge one keyed item; the subkeys in ``nested`` are merged one level deeper."""
+    combined = dict(merged)
+    for subkey, subvalue in found.items():
+        if subkey in nested and subkey in combined:
+            combined[subkey] = _merge_keyed(
+                combined[subkey],
+                subvalue,
+                f'{key}[{subkey!r}]',
+                fmriprep_dir,
+            )
+            continue
+
+        if subkey in combined and combined[subkey] != subvalue:
+            raise ValueError(
+                f'Conflicting derivatives for {key}[{subkey!r}]: '
+                f'{combined[subkey]} and {subvalue} (from {fmriprep_dir})'
+            )
+        combined[subkey] = subvalue
+    return combined

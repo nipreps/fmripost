@@ -635,3 +635,161 @@ def test_collect_runs_processing_space(tmp_path):
         collect_runs('01', fmriprep_dir=root, processing_space=('MNI152NLin2009cAsym', {}))
     ) == ['sub-01_task-rest_run-1_space-MNI152NLin2009cAsym_desc-preproc_bold.nii.gz']
     assert collect_runs('01', fmriprep_dir=root, processing_space=('T1w', {})) == []
+
+
+HEMIS = ('L', 'R')
+SURFACES = ('white', 'pial', 'midthickness')
+
+# The cortical surfaces, spheres and cortex mask fMRIPrep (sMRIPrep) writes
+ANAT_SURFACES = [
+    *(
+        {'hemi': hemi, 'suffix': surface, 'extension': '.surf.gii'}
+        for hemi in HEMIS
+        for surface in SURFACES
+    ),
+    *(
+        {'hemi': hemi, 'desc': 'cortex', 'suffix': 'mask', 'extension': '.label.gii'}
+        for hemi in HEMIS
+    ),
+    *(
+        {'hemi': hemi, 'space': space, 'desc': desc, 'suffix': 'sphere', 'extension': '.surf.gii'}
+        for hemi in HEMIS
+        for space, desc in (('fsaverage', 'reg'), ('fsLR', 'reg'), ('fsLR', 'msmsulc'))
+    ),
+    *(
+        {
+            'hemi': hemi,
+            'space': 'fsLR',
+            'den': '32k',
+            'suffix': surface,
+            'extension': '.surf.gii',
+        }
+        for hemi in HEMIS
+        for surface in SURFACES
+    ),
+    # Not collected: the fsnative sphere and inflated surface
+    *({'hemi': hemi, 'suffix': 'sphere', 'extension': '.surf.gii'} for hemi in HEMIS),
+    *({'hemi': hemi, 'suffix': 'inflated', 'extension': '.surf.gii'} for hemi in HEMIS),
+]
+
+
+def _surface_bold(space, den=None, **extra):
+    """fMRIPrep's preprocessed BOLD of the test run on one surface space, both hemispheres."""
+    density = {} if den is None else {'den': den}
+    return [
+        {
+            **RUN,
+            'hemi': hemi,
+            'space': space,
+            **density,
+            **extra,
+            'suffix': 'bold',
+            'extension': '.func.gii',
+        }
+        for hemi in HEMIS
+    ]
+
+
+def _pair(template):
+    return {hemi: template.format(hemi=hemi) for hemi in HEMIS}
+
+
+def test_collect_run_surfaces(tmp_path):
+    """Surface outputs, surfaces and spheres are collected for surface spaces."""
+    func = [
+        *FUNC_MINIMAL,
+        *_surface_bold('fsnative'),
+        # fMRIPrep names fsaverage outputs by their FreeSurfer names, without a density
+        *_surface_bold('fsaverage5'),
+        *_surface_bold('fsLR', '32k'),
+        # Not fMRIPrep's: postprocessed, or at another density
+        *_surface_bold('fsLR', '32k', desc='smoothed'),
+        *_surface_bold('fsLR', '59k'),
+    ]
+    root = _make(tmp_path, 'surfaces', {'01': {'anat': ANAT + ANAT_SURFACES, 'func': func}})
+
+    # Without surface spaces, nothing surface-related is collected
+    assert collect_run(_raw(), fmriprep_dirs=[root]).surfaces == {}
+
+    inputs = collect_run(
+        _raw(),
+        fmriprep_dirs=[root],
+        references=[
+            ('fsnative', {}),
+            ('fsaverage', {'den': '10k'}),
+            ('fsLR', {'den': '32k'}),
+            ('onavg', {'den': '10k'}),
+        ],
+    )
+    run = 'sub-01_task-rest_run-1_hemi-{hemi}'
+    assert _names(inputs.preproc) == {
+        'fsnative': {'bold': _pair(f'{run}_space-fsnative_bold.func.gii')},
+        'fsaverage:den-10k': {'bold': _pair(f'{run}_space-fsaverage5_bold.func.gii')},
+        'fsLR:den-32k': {'bold': _pair(f'{run}_space-fsLR_den-32k_bold.func.gii')},
+    }
+    assert _names(inputs.surfaces) == {
+        **{surface: _pair(f'sub-01_hemi-{{hemi}}_{surface}.surf.gii') for surface in SURFACES},
+        'cortex_mask': _pair('sub-01_hemi-{hemi}_desc-cortex_mask.label.gii'),
+        'spheres': {
+            f'{space}:desc-{desc}': _pair(
+                f'sub-01_hemi-{{hemi}}_space-{space}_desc-{desc}_sphere.surf.gii'
+            )
+            for space, desc in (('fsaverage', 'reg'), ('fsLR', 'reg'), ('fsLR', 'msmsulc'))
+        },
+        'resampled_surfaces': {
+            'fsLR:den-32k': {
+                surface: _pair(f'sub-01_hemi-{{hemi}}_space-fsLR_den-32k_{surface}.surf.gii')
+                for surface in SURFACES
+            },
+        },
+    }
+    # Loggable as JSON
+    assert inputs.as_dict()['surfaces']['spheres']['fsLR:desc-msmsulc']['L']
+
+
+def test_collect_run_surface_missing_hemisphere(tmp_path):
+    """A surface file found for only one hemisphere is an error, not half a pair."""
+    anat = [item for item in ANAT + ANAT_SURFACES if item != ANAT_SURFACES[0]]
+    func = [*FUNC_MINIMAL, *_surface_bold('fsLR', '32k')[:1]]
+    root = _make(tmp_path, 'half', {'01': {'anat': anat, 'func': func}})
+
+    # Not looked at without surface spaces
+    assert collect_run(_raw(), fmriprep_dirs=[root]).surfaces == {}
+
+    with pytest.raises(ValueError, match=r'\(white\) is missing a hemisphere'):
+        collect_run(_raw(), fmriprep_dirs=[root], references=[('fsnative', {})])
+
+    root = _make(
+        tmp_path,
+        'half_bold',
+        {'01': {'anat': ANAT + ANAT_SURFACES, 'func': func}},
+    )
+    with pytest.raises(ValueError, match=r'BOLD on fsLR \(bold\) is missing a hemisphere'):
+        collect_run(_raw(), fmriprep_dirs=[root], references=[('fsLR', {'den': '32k'})])
+
+
+def test_collect_run_fsaverage_two_names(tmp_path):
+    """The same fsaverage output under its FreeSurfer name and with a density is an error."""
+    func = [*FUNC_MINIMAL, *_surface_bold('fsaverage5'), *_surface_bold('fsaverage', '10k')]
+    root = _make(tmp_path, 'both', {'01': {'anat': ANAT + ANAT_SURFACES, 'func': func}})
+
+    with pytest.raises(ValueError, match='more than one name.*fsaverage5, fsaverage:den-10k'):
+        collect_run(_raw(), fmriprep_dirs=[root], references=[('fsaverage', {'den': '10k'})])
+
+
+def test_collect_run_surfaces_from_several_datasets(tmp_path):
+    """Spheres and resampled surfaces found in different datasets are combined."""
+    msmsulc = [item for item in ANAT_SURFACES if item.get('desc') == 'msmsulc']
+    first = _make(
+        tmp_path,
+        'first',
+        {'01': {'anat': [item for item in ANAT + ANAT_SURFACES if item not in msmsulc]}},
+    )
+    second = _make(tmp_path, 'second', {'01': {'anat': msmsulc, 'func': FUNC_MINIMAL}})
+
+    inputs = collect_run(_raw(), fmriprep_dirs=[first, second], references=[('fsnative', {})])
+    assert sorted(inputs.surfaces['spheres']) == [
+        'fsLR:desc-msmsulc',
+        'fsLR:desc-reg',
+        'fsaverage:desc-reg',
+    ]
