@@ -679,6 +679,14 @@ def test_collect_run_drops_ambiguous_transforms(tmp_path, caplog):
     assert 'Leaving out the transforms from orig to T1w' in caplog.text
 
 
+def test_echo_number():
+    from fmripost.utils.collect import echo_number
+
+    assert echo_number('/d/sub-01_task-rest_echo-3_part-mag_bold.nii.gz') == 3
+    with pytest.raises(ValueError, match='has no numeric echo entity'):
+        echo_number('/d/sub-01_task-rest_bold.nii.gz')
+
+
 def test_drop_ambiguous():
     """Files without both ends are kept; two files to a requested template are an error."""
     from fmripost.utils.collect import _drop_ambiguous

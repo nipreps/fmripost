@@ -76,6 +76,9 @@ def test_read_echo_time(echo_files, tmp_path):
     no_time = _write(tmp_path / 'sub-01_echo-9_bold.nii.gz', np.zeros(SHAPE), {})
     assert read_echo_time(no_time) is None
 
+    no_sidecar = _write(tmp_path / 'sub-01_echo-8_bold.nii.gz', np.zeros(SHAPE))
+    assert read_echo_time(no_sidecar) is None
+
 
 def test_weight_echo_times_errors(tmp_path):
     bare = _write(tmp_path / 'bare_weights.nii.gz', np.zeros((*SHAPE, 2)))
@@ -346,10 +349,10 @@ def _buffers(echo_files, tmp_path, monkeypatch, plans, *, from_raw=True, **kwarg
 
     from fmripost.utils.planning import RunPlan
 
-    def resolve(**_):
-        if not from_raw:
-            raise AssertionError('Nothing is generated from the raw data')
+    calls = []
 
+    def resolve(**kwargs):
+        calls.append(kwargs)
         return GENERATION
 
     monkeypatch.setattr(runs, 'resolve_generation', resolve)
@@ -365,6 +368,8 @@ def _buffers(echo_files, tmp_path, monkeypatch, plans, *, from_raw=True, **kwarg
         fmriprep_dirs=[],
         omp_nthreads=1,
     )
+    # fMRIPrep's processing is replayed only for spaces made from the raw data
+    assert len(calls) == int(from_raw)
     assert generation is (GENERATION if from_raw else None)
     return workflow, buffers
 
@@ -441,4 +446,55 @@ def test_space_buffers_from_boldref(echo_files, tmp_path, monkeypatch):
         run_inputs.hmc,
         str(tmp_path / 'run2anat.txt'),
         str(tmp_path / 'anat2mni6.h5'),
+    ]
+
+
+def test_space_buffers_single_and_boldref(echo_files, tmp_path, monkeypatch):
+    """Spaces from the raw series and from the BOLD reference are built side by side."""
+    single = SpacePlan('func', {}, 'generate', 'func')
+    combined = _write(tmp_path / 'combined_bold.nii.gz', np.zeros((*SHAPE, NVOLS)))
+    from_boldref = _mni6(tmp_path, 'boldref', boldref_bold=combined)
+    workflow, _ = _buffers(echo_files, tmp_path, monkeypatch, [single, from_boldref])
+
+    names = workflow.list_node_names()
+    assert 'bold_minimal_wf.validate_bold' in names
+    assert 'bold_func_wf.resample' in names
+    assert 'boldref_MNI152NLin6Asym_res_2_wf.resample' in names
+    # fMRIPrep's combined series is used as is
+    assert 'boldref_combine_wf.combine' not in names
+    assert not any('echo' in name for name in names)
+
+
+def test_boldref_resample_wf_func(echo_files, tmp_path):
+    """The BOLD reference needs no transforms."""
+    from nipype.interfaces.base import isdefined
+
+    run_inputs = _run_inputs(echo_files, tmp_path)
+    workflow = init_boldref_resample_wf(
+        run_inputs=run_inputs,
+        plan=SpacePlan('func', {}, 'generate', 'func', source='boldref'),
+        target=TargetGrid(fixed_image=run_inputs.boldrefs['run']),
+    )
+    assert not isdefined(workflow.get_node('resample').inputs.transforms)
+    assert 'its BOLD reference' in workflow.__desc__
+
+
+def test_space_sources_func_with_fieldmap(echo_files, tmp_path):
+    """A single-echo series in the BOLD reference comes from the raw series and fieldmap."""
+    from fmripost.workflows.runs import space_sources
+
+    run_inputs = _run_inputs(
+        echo_files,
+        tmp_path,
+        fmap_id='auto00000',
+        run2fmap='run2fmap.txt',
+        fieldmap={'coeffs': 'coeff.nii.gz'},
+    )
+    single = SpacePlan('func', {}, 'generate', 'func')
+    assert space_sources(single, bold_file='raw.nii.gz', run_inputs=run_inputs) == [
+        'raw.nii.gz',
+        run_inputs.bold_mask,
+        run_inputs.hmc,
+        'run2fmap.txt',
+        'coeff.nii.gz',
     ]
