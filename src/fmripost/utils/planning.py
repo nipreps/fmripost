@@ -104,8 +104,9 @@ class SpacePlan:
     #: Planned only because the pipeline needs it (see :mod:`~.processing`);
     #: not written as an output
     internal: bool = False
-    #: Collected preprocessed BOLD (``action == 'collect'``)
-    bold: str | None = None
+    #: Collected preprocessed BOLD (``action == 'collect'``). For a surface space, a
+    #: ``{'L': path, 'R': path}`` pair.
+    bold: str | dict | None = None
     #: Collected brain mask (``action == 'collect'``)
     mask: str | None = None
     #: The single anatomical-to-template transform, when the chain is one forward file.
@@ -122,8 +123,18 @@ class SpacePlan:
     source: Literal['single', 'echoes', 'boldref'] = 'single'
     #: Keys of the internal plans this plan is built from (surfaces, CIFTI)
     depends_on: tuple[str, ...] = ()
-    #: TemplateFlow files resolved during planning (spheres, CIFTI atlases), by role
+    #: TemplateFlow files resolved during planning (spheres, CIFTI atlases), by role.
+    #: A generated template surface has ``sphere``, a ``{'L': path, 'R': path}`` pair.
     template_files: dict = dataclasses.field(default_factory=dict)
+    #: The subject's registration sphere a generated template surface is resampled
+    #: with, as keyed in ``RunInputs.surfaces['spheres']`` (e.g., ``fsLR:desc-msmsulc``)
+    subject_sphere: str | None = None
+    #: fMRIPrep's midthickness surface on the template's vertices (a generated template
+    #: surface), or ``None`` to make it with the same sphere pair
+    resampled_midthickness: dict | None = None
+    #: fMRIPrep's good-voxels mask, for a generated surface, unless there is none or
+    #: ``--ignore goodvoxels`` was given
+    goodvoxels_mask: str | None = None
 
     @property
     def key(self) -> str:
@@ -238,8 +249,58 @@ class RunPlan:
 
     @property
     def needs_raw(self) -> bool:
-        """Whether the raw BOLD series and its metadata are needed."""
-        return bool(self.generated)
+        """Whether the raw BOLD series and its metadata are needed.
+
+        Generated surfaces are sampled from another plan's series (``depends_on``),
+        which needs the raw series only if it is generated too.
+        """
+        return any(plan.kind != 'surface' for plan in self.generated)
+
+    def topological(self) -> tuple[SpacePlan, ...]:
+        """Return the plans with every plan after the plans it depends on.
+
+        Plans keep their order otherwise (e.g., anatomical, then surfaces, then CIFTI).
+
+        Raises
+        ------
+        ValueError
+            If a plan depends on a plan that isn't in the run, or dependencies form a
+            cycle.
+
+        Examples
+        --------
+        >>> surface = SpacePlan('fsnative', {}, 'generate', 'surface', depends_on=('anat',))
+        >>> anat = SpacePlan('anat', {}, 'generate', 'anat', internal=True)
+        >>> plan = RunPlan(spaces=(surface, anat), processing_key='anat')
+        >>> [space.key for space in plan.topological()]
+        ['anat', 'fsnative']
+
+        """
+        by_key = {plan.key: plan for plan in self.spaces}
+        ordered: dict[str, SpacePlan] = {}
+        visiting: set[str] = set()
+
+        def visit(plan: SpacePlan) -> None:
+            if plan.key in ordered:
+                return
+
+            if plan.key in visiting:
+                raise ValueError(f'The plans of this run depend on each other: {plan.key}')
+
+            visiting.add(plan.key)
+            for key in plan.depends_on:
+                if key not in by_key:
+                    raise ValueError(f'{plan.key} depends on {key}, which is not planned.')
+
+                visit(by_key[key])
+
+            visiting.discard(plan.key)
+            ordered[plan.key] = plan
+
+        for plan in self.spaces:
+            visit(plan)
+
+        return tuple(ordered.values())
 
 
 def space_kind(space: str, spec: dict | None = None) -> SpaceKind:
@@ -400,6 +461,7 @@ def plan_run(
     has_raw_bold: bool,
     multi_echo: bool = False,
     force_resample: bool = False,
+    ignore_goodvoxels: bool = False,
 ) -> RunPlan:
     """Decide, for each output space, whether to collect or generate the run's BOLD series.
 
@@ -416,6 +478,15 @@ def plan_run(
       its brain mask, a chain from where the coregistration ends to the reference
       (usually empty), and the run's coregistration BOLD reference;
     - ``func``/``boldref``: the run's coregistration BOLD reference.
+
+    A surface space is collected when fMRIPrep wrote its BOLD surfaces for both
+    hemispheres. Otherwise it is generated: sampled from the series in the anatomical
+    reference (an ``anat`` plan, added as an internal plan if not requested, which the
+    surface plan names in ``depends_on``). That needs fMRIPrep's white, pial and
+    midthickness surfaces, and for a template, a pair of registration spheres (see
+    :func:`_plan_sphere_pair`), of which TemplateFlow's half is downloaded here.
+    fMRIPrep's good-voxels mask is used for generated surfaces unless
+    ``ignore_goodvoxels``; it is never computed.
 
     The processing space and the required references are always planned, and marked
     internal unless requested. Every ``func``-kind space (``func``, ``run``, ``bold``,
@@ -441,6 +512,9 @@ def plan_run(
         optimally combined outputs.
     force_resample
         Generate every space, even those fMRIPrep wrote.
+    ignore_goodvoxels
+        Sample generated surfaces without fMRIPrep's good-voxels mask
+        (``--ignore goodvoxels``).
 
     Raises
     ------
@@ -464,62 +538,96 @@ def plan_run(
             internal.add(key)
 
     surfaces = [key for key, reference in requested.items() if space_kind(*reference) == 'surface']
-    if surfaces:
-        raise ValueError(f'Surface output spaces cannot be planned yet: {", ".join(surfaces)}.')
+    collected_surfaces = [key for key in surfaces if _has_surface_bold(run_inputs, key)]
+    if force_resample:
+        collected_surfaces = []
 
-    plans = []
-    failures = []
+    # Generated surfaces are sampled from the series in the anatomical reference
+    anat_key = None
+    if len(collected_surfaces) < len(surfaces):
+        anat_key = _surface_source_key(run_inputs, requested)
+        if anat_key not in requested:
+            requested[anat_key] = ('anat', {})
+            internal.add(anat_key)
+
+    plans: dict[str, SpacePlan] = {}
+    failures: dict[str, list[str]] = {}
     for key, (space, spec) in requested.items():
         kind = space_kind(space, spec)
-        is_internal = key in internal
-        collected = run_inputs.preproc.get(key, {})
-        if not force_resample and collected.get('bold') and collected.get('mask'):
-            plans.append(
-                SpacePlan(
-                    space=space,
-                    spec=spec,
-                    action='collect',
-                    kind=kind,
-                    internal=is_internal,
-                    bold=collected['bold'],
-                    mask=collected['mask'],
-                )
-            )
+        if kind == 'surface':
             continue
 
-        missing = _missing_for_generation(
+        plan, missing = _plan_volume(
             run_inputs,
             space,
             spec,
             kind,
-            has_raw_bold,
-            multi_echo,
+            internal=key in internal,
+            has_raw_bold=has_raw_bold,
+            multi_echo=multi_echo,
+            force_resample=force_resample,
         )
-        chain, inverse = (), ()
-        target = _chain_target(run_inputs, space, spec, kind)
-        if target and run_inputs.coreg_chain:
-            try:
-                chain, inverse = find_anat_chain(run_inputs, target)
-            except (ValueError, FileNotFoundError) as error:
-                start = f'from {run_inputs.coreg_target} ' if run_inputs.coreg_target else ''
-                missing.append(f'transform chain {start}to {target} ({error})')
-
         if missing:
-            failures.append((key, missing))
-            continue
+            failures[key] = missing
+        else:
+            plans[key] = plan
 
-        single = kind == 'template' and len(chain) == 1 and not inverse[0]
-        plans.append(
-            SpacePlan(
+    goodvoxels = None if ignore_goodvoxels else run_inputs.goodvoxels_mask
+    if ignore_goodvoxels and collected_surfaces:
+        LOGGER.warning(
+            '--ignore goodvoxels has no effect on the surfaces collected from fMRIPrep '
+            f'({", ".join(collected_surfaces)}); use --force resample to generate them.'
+        )
+
+    for key in surfaces:
+        space, spec = requested[key]
+        if key in collected_surfaces:
+            plans[key] = SpacePlan(
                 space=space,
                 spec=spec,
-                action='generate',
-                kind=kind,
-                internal=is_internal,
-                anat2std=chain[0] if single else None,
-                anat2target=chain,
-                anat2target_inverse=inverse,
+                action='collect',
+                kind='surface',
+                internal=key in internal,
+                bold=run_inputs.preproc[key]['bold'],
             )
+            continue
+
+        missing = _missing_for_surfaces(run_inputs)
+        if anat_key in failures:
+            missing.append(f'the {anat_key} series the surfaces are sampled from')
+
+        fields = {}
+        if space != 'fsnative':
+            try:
+                fields = _plan_sphere_pair(run_inputs, space, spec)
+            except (ValueError, FileNotFoundError) as error:
+                missing.append(str(error))
+
+        if missing:
+            failures[key] = missing
+            continue
+
+        plans[key] = SpacePlan(
+            space=space,
+            spec=spec,
+            action='generate',
+            kind='surface',
+            internal=key in internal,
+            depends_on=(anat_key,),
+            goodvoxels_mask=goodvoxels,
+            **fields,
+        )
+
+    generated = [key for key in surfaces if key in plans and key not in collected_surfaces]
+    if (
+        generated
+        and goodvoxels is None
+        and not ignore_goodvoxels
+        and run_inputs.fmriprep_settings.get('project_goodvoxels')
+    ):
+        LOGGER.info(
+            "fMRIPrep's records say it projected good voxels only, but it wrote no "
+            'good-voxels mask for this run; the surfaces are sampled without one.'
         )
 
     if failures:
@@ -528,13 +636,290 @@ def plan_run(
             if force_resample
             else 'fMRIPrep did not write their preprocessed BOLD series and brain mask'
         )
-        details = '\n'.join(f'- {key}: missing {", ".join(missing)}' for key, missing in failures)
+        details = '\n'.join(
+            f'- {key}: missing {", ".join(failures[key])}' for key in requested if key in failures
+        )
         raise ValueError(
             f'Cannot generate these output spaces for {run_inputs.bold_file} '
             f'({reason}):\n{details}'
         )
 
-    return RunPlan(spaces=tuple(plans), processing_key=processing_key)
+    return RunPlan(
+        spaces=tuple(plans[key] for key in requested if key in plans),
+        processing_key=processing_key,
+    )
+
+
+def _plan_volume(
+    run_inputs: RunInputs,
+    space: str,
+    spec: dict,
+    kind: str,
+    *,
+    internal: bool,
+    has_raw_bold: bool,
+    multi_echo: bool,
+    force_resample: bool,
+) -> tuple[SpacePlan | None, list[str]]:
+    """Plan one volumetric space, or list what its generation misses."""
+    collected = run_inputs.preproc.get(reference_key(space, spec), {})
+    if not force_resample and collected.get('bold') and collected.get('mask'):
+        plan = SpacePlan(
+            space=space,
+            spec=spec,
+            action='collect',
+            kind=kind,
+            internal=internal,
+            bold=collected['bold'],
+            mask=collected['mask'],
+        )
+        return plan, []
+
+    missing = _missing_for_generation(run_inputs, space, spec, kind, has_raw_bold, multi_echo)
+    chain, inverse = (), ()
+    target = _chain_target(run_inputs, space, spec, kind)
+    if target and run_inputs.coreg_chain:
+        try:
+            chain, inverse = find_anat_chain(run_inputs, target)
+        except (ValueError, FileNotFoundError) as error:
+            start = f'from {run_inputs.coreg_target} ' if run_inputs.coreg_target else ''
+            missing.append(f'transform chain {start}to {target} ({error})')
+
+    if missing:
+        return None, missing
+
+    single = kind == 'template' and len(chain) == 1 and not inverse[0]
+    plan = SpacePlan(
+        space=space,
+        spec=spec,
+        action='generate',
+        kind=kind,
+        internal=internal,
+        anat2std=chain[0] if single else None,
+        anat2target=chain,
+        anat2target_inverse=inverse,
+    )
+    return plan, []
+
+
+#: fMRIPrep's fsnative surfaces every generated surface space needs
+SURFACE_NAMES = ('white', 'pial', 'midthickness')
+
+
+def _has_surface_bold(run_inputs: RunInputs, key: str) -> bool:
+    """Whether fMRIPrep's BOLD surfaces were collected for both hemispheres."""
+    bold = run_inputs.preproc.get(key, {}).get('bold')
+    return isinstance(bold, Mapping) and bool(bold.get('L')) and bool(bold.get('R'))
+
+
+def _surface_source_key(run_inputs: RunInputs, requested: Mapping) -> str:
+    """Return the key of the plan generated surfaces are sampled from.
+
+    It targets the anatomical reference, where the surfaces are: ``anat``, or a
+    requested ``T1w`` when the reference is T1w (the same series).
+    """
+    if 'anat' not in requested and run_inputs.anat_ref == 'T1w' and 'T1w' in requested:
+        return 'T1w'
+
+    return 'anat'
+
+
+def _missing_for_surfaces(run_inputs: RunInputs) -> list[str]:
+    return [
+        f"fMRIPrep's {name} surfaces" for name in SURFACE_NAMES if name not in run_inputs.surfaces
+    ]
+
+
+def _plan_sphere_pair(run_inputs: RunInputs, template: str, spec: Mapping) -> dict:
+    """Choose the sphere pair a template surface is resampled with, and fetch its half.
+
+    In order, as fMRIPrep chooses for its own outputs:
+
+    1. a sphere fMRIPrep registered to the template itself (and its cohort), with the
+       template's own sphere (``tpl-<T>_den-<d>_sphere``);
+    2. the subject's fsLR sphere, with ``tpl-<T>_space-fsLR_den-<d>_sphere``;
+    3. any other sphere fMRIPrep wrote, in a space ``S`` for which TemplateFlow has
+       ``tpl-<T>_space-S_den-<d>_sphere``.
+
+    The fsLR sphere is fMRIPrep's MSMSulc sphere when its records say it ran MSMSulc,
+    the ``reg`` sphere when they say it didn't, and otherwise MSMSulc's if fMRIPrep
+    wrote it. A fMRIPrep sphere has no cohort entity, so it never matches a template
+    cohort in (1).
+
+    Returns
+    -------
+    fields
+        :class:`SpacePlan` fields: ``subject_sphere``, ``template_files['sphere']`` and
+        ``resampled_midthickness``.
+
+    Raises
+    ------
+    ValueError
+        If no sphere pair exists, or the fsLR sphere fMRIPrep's records call for is
+        missing.
+    FileNotFoundError
+        If TemplateFlow's sphere can't be fetched.
+
+    """
+    cohort = None if spec.get('cohort') is None else str(spec['cohort'])
+    density = str(spec['den'])
+    label = template if cohort is None else f'{template} cohort {cohort}'
+    subject = _subject_spheres(run_inputs)
+    offered = dict(_template_sphere_spaces(template, cohort, density))
+
+    candidates = []
+    if (template, cohort) in subject and None in offered:
+        candidates.append(((template, cohort), None))
+
+    if ('fsLR', None) in subject and 'fsLR' in offered:
+        candidates.append((('fsLR', None), 'fsLR'))
+
+    candidates += [
+        ((space, None), space)
+        for space, sphere_cohort in sorted(subject)
+        if sphere_cohort is None and space not in ('fsLR', template) and space in offered
+    ]
+    if not candidates:
+        wrote = ', '.join(sorted(key for key in subject.values() if key))
+        spaces = ', '.join(sorted(space or f'{template} itself' for space in offered))
+        raise ValueError(
+            f'a pair of registration spheres for {label} den-{density}: fMRIPrep wrote '
+            f'{f"spheres {wrote}" if wrote else "no spheres"}, and TemplateFlow has '
+            f'spheres of {label} den-{density} in {spaces or "no space"}'
+        )
+
+    (sphere_space, sphere_cohort), space = candidates[0]
+    sphere = subject[sphere_space, sphere_cohort]
+    if sphere is None:
+        raise ValueError(
+            "fMRIPrep's MSMSulc fsLR sphere (its records say it ran MSMSulc, but no "
+            'desc-msmsulc sphere was found)'
+        )
+
+    resampled_key = reference_key(
+        template,
+        {'den': density, **({'cohort': cohort} if cohort is not None else {})},
+    )
+    resampled = run_inputs.surfaces.get('resampled_surfaces', {}).get(resampled_key, {})
+    return {
+        'subject_sphere': sphere,
+        'template_files': {
+            'sphere': _fetch_template_sphere(template, cohort, space, offered[space], density),
+        },
+        'resampled_midthickness': resampled.get('midthickness'),
+    }
+
+
+def _subject_spheres(run_inputs: RunInputs) -> dict[tuple[str, str | None], str | None]:
+    """Key fMRIPrep's spheres by ``(space, cohort)``.
+
+    fsLR's is chosen as described in :func:`_plan_sphere_pair`, and is ``None`` when
+    fMRIPrep's records call for MSMSulc but only its ``reg`` sphere exists. Other spaces
+    use their ``reg`` sphere.
+    """
+    by_space: dict[tuple[str, str | None], dict[str, str]] = {}
+    for key in run_inputs.surfaces.get('spheres', {}):
+        space, *parts = key.split(':')
+        entities = dict(part.split('-', 1) for part in parts)
+        space_key = (space, entities.get('cohort'))
+        by_space.setdefault(space_key, {})[entities.get('desc')] = key
+
+    msmsulc = run_inputs.fmriprep_settings.get('run_msmsulc')
+    spheres: dict[tuple[str, str | None], str | None] = {}
+    for space_key, by_desc in by_space.items():
+        if space_key != ('fsLR', None):
+            if 'reg' in by_desc:
+                spheres[space_key] = by_desc['reg']
+
+            continue
+
+        if msmsulc is None:
+            chosen = by_desc.get('msmsulc') or by_desc.get('reg')
+        elif msmsulc:
+            chosen = by_desc.get('msmsulc')
+        else:
+            chosen = by_desc.get('reg')
+
+        if chosen:
+            spheres[space_key] = chosen
+        elif msmsulc and 'reg' in by_desc:
+            # fMRIPrep would have used MSMSulc's sphere: an error if fsLR is chosen
+            spheres[space_key] = None
+
+    return spheres
+
+
+_SPHERE_ENTITY = re.compile(r'(?:^|_)(space|desc)-([a-zA-Z0-9]+)(?=_)')
+
+
+@functools.lru_cache
+def _template_sphere_spaces(
+    template: str,
+    cohort: str | None,
+    density: str,
+) -> tuple[tuple[str | None, str | None], ...]:
+    """List the spaces of TemplateFlow's spheres of a template, without downloading them.
+
+    Returns ``(space, desc)`` pairs: ``space`` is ``None`` for the template's own sphere.
+    Spheres without a ``desc`` are preferred, then ``desc-reg``; others (e.g.,
+    fsaverage's ``desc-std``) are skipped.
+    """
+    from templateflow import api
+
+    query = {} if cohort is None else {'cohort': cohort}
+    found: dict[str | None, str | None] = {}
+    for path in api.ls(
+        template=template,
+        density=density,
+        hemi='L',
+        suffix='sphere',
+        extension='.surf.gii',
+        **query,
+    ):
+        entities = dict(_SPHERE_ENTITY.findall(Path(path).name))
+        space, desc = entities.get('space'), entities.get('desc')
+        if desc not in (None, 'reg'):
+            continue
+
+        # A sphere without a desc wins over desc-reg
+        if space not in found or desc is None:
+            found[space] = desc
+
+    return tuple(found.items())
+
+
+def _fetch_template_sphere(
+    template: str,
+    cohort: str | None,
+    space: str | None,
+    desc: str | None,
+    density: str,
+) -> dict[str, str]:
+    """Fetch a TemplateFlow sphere pair, as ``{'L': path, 'R': path}``."""
+    from templateflow import api
+
+    query = {} if cohort is None else {'cohort': cohort}
+    pair = {}
+    for hemi in ('L', 'R'):
+        path = api.get(
+            template=template,
+            space=space,
+            density=density,
+            desc=desc,
+            hemi=hemi,
+            suffix='sphere',
+            extension='.surf.gii',
+            **query,
+        )
+        paths = path if isinstance(path, list) else [path]
+        if len(paths) != 1 or not paths[0]:
+            raise FileNotFoundError(
+                f'TemplateFlow has {len(paths)} hemi-{hemi} spheres of {template} '
+                f'(cohort {cohort}, space {space}, den {density}, desc {desc})'
+            )
+        pair[hemi] = str(paths[0])
+
+    return pair
 
 
 def anat_aliases(run_inputs: RunInputs) -> dict[str, str]:
