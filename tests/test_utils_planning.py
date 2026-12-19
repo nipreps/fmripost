@@ -190,6 +190,44 @@ def test_plan_multi_echo_fails():
         plan_run(run_inputs, [MNI09], has_raw_bold=True, multi_echo=True)
 
 
+def test_plan_multi_echo_without_combining():
+    """A tool that resamples each echo itself plans a multi-echo run as single-echo."""
+    # The raw echoes make the run multi-echo, but there are no weights to combine them
+    run_inputs = _run_inputs(
+        preproc=_preproc('MNI152NLin6Asym:res-2'),
+        **{**ECHOES, 'echo_weights': None},
+    )
+    for multi_echo in (False, True):
+        plan = plan_run(
+            run_inputs,
+            [MNI09],
+            has_raw_bold=True,
+            multi_echo=multi_echo,
+            combine_echoes=False,
+        )
+        mni09 = plan.outputs[0]
+        assert mni09.action == 'generate'
+        assert mni09.source == 'single'
+        assert mni09.boldref_bold is None
+        assert plan.needs_raw
+
+    # A space fMRIPrep wrote is its combined series, so it is generated, not collected,
+    # on multi-echo and single-echo runs alike
+    for echoes in (ECHOES, {}):
+        run_inputs = _run_inputs(preproc=_preproc('MNI152NLin6Asym:res-2'), **echoes)
+        plan = plan_run(run_inputs, [MNI6], has_raw_bold=True, combine_echoes=False)
+        assert plan.processing.action == 'generate'
+        assert plan.processing.source == 'single'
+        assert plan.processing.bold is None
+
+    # It still needs what a single-echo space does
+    run_inputs = _run_inputs(preproc=_preproc('MNI152NLin6Asym:res-2'), hmc=None, **ECHOES)
+    with pytest.raises(ValueError, match='head-motion transforms') as error:
+        plan_run(run_inputs, [MNI09], has_raw_bold=True, combine_echoes=False)
+
+    assert 'echo-combination weights' not in str(error.value)
+
+
 def test_plan_generate_template_with_cohort():
     space = ('MNIPediatricAsym', {'res': '2', 'cohort': '1'})
     plan = plan_run(_run_inputs(), [space], has_raw_bold=True)
