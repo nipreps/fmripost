@@ -36,6 +36,8 @@ Interfaces
 
 .. automodule:: fmripost.interfaces.cifti
 
+.. automodule:: fmripost.interfaces.bids
+
 .. automodule:: fmripost.interfaces.afni
    :members:
 

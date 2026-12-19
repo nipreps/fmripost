@@ -165,8 +165,9 @@ def init_map_to_spaces_wf(
     -------
     One field per space it is written in (:func:`map_output_plans`), named by
     :func:`~fmripost.workflows.runs.space_slug`: a volume, an ``[L, R]`` pair of
-    GIFTI files for a surface, or a dense scalar file for CIFTI, whose metadata is in
-    ``<slug>_metadata``.
+    shape GIFTI files (``.shape.gii``) for a surface, or a dense scalar file
+    (``.dscalar.nii``) for CIFTI, whose metadata is in ``<slug>_metadata``. Their
+    extensions name them in :class:`~fmripost.interfaces.bids.DerivativesDataSink`.
 
     """
     from niworkflows.engine.workflows import LiterateWorkflow as Workflow
@@ -251,10 +252,16 @@ def init_map_to_spaces_wf(
                 name=f'surf_{space_slug(plan)}_wf',
                 data=data,
             )
+            # Maps on surfaces are shape GIFTI files, as fMRIPrep names them
+            as_shape = pe.Node(
+                niu.Function(function=_as_shape_gifti, output_names=['out_files']),
+                name=f'shape_gifti_{space_slug(plan)}',
+            )
             node, field = volumes[plan.depends_on[0]]
             workflow.connect([
                 (node, surface_wf, [(field, 'inputnode.bold_anat')]),
-                (surface_wf, outputnode, [('outputnode.bold_gifti', space_slug(plan))]),
+                (surface_wf, as_shape, [('outputnode.bold_gifti', 'in_files')]),
+                (as_shape, outputnode, [('out_files', space_slug(plan))]),
             ])  # fmt:skip
             workflow.__desc__ += surface_wf.__desc__
             surface_wf.__desc__ = None
@@ -325,3 +332,17 @@ def _init_map_resample_wf(
         (resample, outputnode, [('out_file', 'out_file')]),
     ])  # fmt:skip
     return workflow
+
+
+def _as_shape_gifti(in_files):
+    """Copy a map's functional GIFTI files ([L, R]) to shape GIFTI files."""
+    import shutil
+    from pathlib import Path
+
+    out_files = []
+    for hemi, in_file in zip('LR', in_files, strict=True):
+        out_file = Path(f'map_hemi-{hemi}.shape.gii').absolute()
+        shutil.copyfile(in_file, out_file)
+        out_files.append(str(out_file))
+
+    return out_files
