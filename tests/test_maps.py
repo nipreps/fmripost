@@ -163,6 +163,9 @@ def test_map_to_spaces_continuous():
     assert ('resample_anat_wf', 'cifti_fsLR_den_91k_wf') in edges
     assert ('resample_MNI152NLin6Asym_res_2_wf', 'cifti_fsLR_den_91k_wf') in edges
     assert ('resample_T1w_wf', 'outputnode') in edges
+    # Maps on surfaces are written as shape GIFTI files
+    assert ('surf_fsnative_wf', 'shape_gifti_fsnative') in edges
+    assert ('shape_gifti_fsnative', 'outputnode') in edges
     # The internal fsLR surface isn't sampled on its own
     assert 'surf_fsLR_den_32k_wf' not in {
         name.split('.')[0] for name in workflow.list_node_names()
@@ -345,3 +348,24 @@ def test_map_to_spaces_without_resampling():
     )
     resample = workflow.get_node('resample_T1w_wf.resample').inputs
     assert not isdefined(resample.transforms)
+
+
+def test_as_shape_gifti(tmp_path, monkeypatch):
+    """A map's functional GIFTI files are copied to shape GIFTI files, in [L, R] order."""
+    from fmripost.workflows.maps import _as_shape_gifti
+
+    in_files = []
+    for hemi in 'LR':
+        in_file = tmp_path / f'{hemi}.func.gii'
+        in_file.write_text(hemi)
+        in_files.append(str(in_file))
+
+    monkeypatch.chdir(tmp_path)
+    out_files = _as_shape_gifti(in_files)
+    assert [Path(out_file).name for out_file in out_files] == [
+        'map_hemi-L.shape.gii',
+        'map_hemi-R.shape.gii',
+    ]
+    assert [Path(out_file).read_text() for out_file in out_files] == ['L', 'R']
+    with pytest.raises(ValueError, match='shorter'):
+        _as_shape_gifti(in_files[:1])
