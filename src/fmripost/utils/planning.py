@@ -498,6 +498,7 @@ def plan_run(
     required_references: Iterable[tuple[str, dict]] = (),
     has_raw_bold: bool,
     multi_echo: bool = False,
+    combine_echoes: bool = True,
     force_resample: bool = False,
     ignore_goodvoxels: bool = False,
     cifti_density: str | None = None,
@@ -557,6 +558,13 @@ def plan_run(
     multi_echo
         Whether the run is multi-echo. It is also when its collected derivatives say so
         (:attr:`~.collect.RunInputs.multi_echo`).
+    combine_echoes
+        Whether a multi-echo run's spaces are made from its combined series. Set it to
+        ``False`` for a tool that resamples each echo itself, such as one using the
+        phase: every space is then generated as for a single-echo run, from the raw
+        series the tool resamples, and ``multi_echo`` doesn't matter. Nothing is
+        collected, since fMRIPrep's series of a multi-echo run are combined; this applies
+        to single-echo runs too, so that a tool plans every run alike.
     force_resample
         Generate every space, even those fMRIPrep wrote.
     ignore_goodvoxels
@@ -585,9 +593,11 @@ def plan_run(
         such space and what it misses), or ``cifti_density`` is unknown.
 
     """
-    multi_echo = multi_echo or run_inputs.multi_echo
-    # Nothing fMRIPrep wrote is the caller's series
-    force_resample = force_resample or from_boldref
+    # A tool that resamples each echo itself plans as for a single-echo run
+    multi_echo = combine_echoes and (multi_echo or run_inputs.multi_echo)
+    # Nothing fMRIPrep wrote is the caller's series, or the raw series a tool resamples
+    # echo by echo (fMRIPrep's are combined)
+    force_resample = force_resample or from_boldref or not combine_echoes
     requested = {}
     for space, spec in spaces:
         space, spec = canonical_reference(space, spec)
