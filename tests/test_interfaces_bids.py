@@ -22,11 +22,11 @@ TOOL_PATTERNS = (
     (
         'sub-{subject}[/ses-{session}]/{datatype<func>|func}/sub-{subject}[_ses-{session}]'
         '_task-{task}[_dir-{direction}][_run-{run}][_space-{space}][_cohort-{cohort}]'
-        '[_res-{res}][_model-{model}][_desc-{desc}]_{suffix<bold|boldmap>}'
+        '[_res-{res}][_flavor-{flavor}][_desc-{desc}]_{suffix<bold|boldmap>}'
         '.{extension<nii|nii.gz|json>|nii.gz}'
     ),
 )
-TOOL_ENTITIES = ({'name': 'model', 'pattern': '[_/\\\\]+model-([a-zA-Z0-9]+)'},)
+TOOL_ENTITIES = ({'name': 'flavor', 'pattern': '[_/\\\\]+flavor-([a-zA-Z0-9]+)'},)
 
 
 class ToolDataSink(
@@ -134,10 +134,10 @@ def test_tool_patterns_first(tmp_path):
     in_file = tmp_path / 'map.nii.gz'
     nb.save(nb.Nifti1Image(np.zeros((2, 2, 2), dtype='float32'), np.eye(4)), in_file)
     plan = SpacePlan('MNIPediatricAsym', {'cohort': '1', 'res': '2'}, 'generate', 'template')
-    out_file = _sink(tmp_path, str(in_file), plan, sink=ToolDataSink, model='a', suffix='boldmap')
-    assert out_file == (f'{RUN}_space-MNIPediatricAsym_cohort-1_res-2_model-a_boldmap.nii.gz')
+    out_file = _sink(tmp_path, str(in_file), plan, sink=ToolDataSink, flavor='a', suffix='boldmap')
+    assert out_file == (f'{RUN}_space-MNIPediatricAsym_cohort-1_res-2_flavor-a_boldmap.nii.gz')
     assert ToolDataSink._file_patterns == (*TOOL_PATTERNS, *SPACE_PATTERNS)
-    assert {'model', 'density', 'cohort', 'den', 'hemi'} <= ToolDataSink._allowed_entities
+    assert {'flavor', 'density', 'cohort', 'den', 'hemi'} <= ToolDataSink._allowed_entities
 
     # The base sink has no volume patterns
     with pytest.raises(ValueError, match='Could not build path'):
@@ -173,3 +173,20 @@ def test_sink_entities_conflict():
 
     with pytest.raises(ValueError, match='Two densities'):
         DerivativesDataSink(den='91k', density='170k')
+
+
+def test_subclass_keywords():
+    """A subclass's entities and patterns are each set only when given."""
+
+    class PatternsOnly(DerivativesDataSink, patterns=TOOL_PATTERNS):
+        """A datasink with patterns of its own."""
+
+    class EntitiesOnly(DerivativesDataSink, entities=TOOL_ENTITIES):
+        """A datasink with entities of its own."""
+
+    assert PatternsOnly._file_patterns == (*TOOL_PATTERNS, *SPACE_PATTERNS)
+    assert PatternsOnly._allowed_entities == DerivativesDataSink._allowed_entities
+    assert 'flavor' not in PatternsOnly._allowed_entities
+
+    assert EntitiesOnly._file_patterns == SPACE_PATTERNS
+    assert EntitiesOnly._allowed_entities == DerivativesDataSink._allowed_entities | {'flavor'}
