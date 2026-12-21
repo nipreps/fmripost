@@ -373,8 +373,10 @@ def init_wb_vol_surf_wf(
         name='select_surfaces',
         run_without_submitting=True,
     )
+    # Datasinks take a file's extension from its name, and Workbench's default name is the
+    # surface's, with its extension
     volume_to_surface = pe.Node(
-        VolumeToSurfaceMapping(method='ribbon-constrained'),
+        VolumeToSurfaceMapping(method='ribbon-constrained', out_file='bold.func.gii'),
         name='volume_to_surface',
         mem_gb=mem_gb * 3,
         n_procs=omp_nthreads,
@@ -399,7 +401,7 @@ def init_wb_vol_surf_wf(
 
     if dilate:
         metric_dilate = pe.Node(
-            MetricDilate(distance=10, nearest=True),
+            MetricDilate(distance=10, nearest=True, out_file='bold.func.gii'),
             name='metric_dilate',
             mem_gb=1,
             n_procs=omp_nthreads,

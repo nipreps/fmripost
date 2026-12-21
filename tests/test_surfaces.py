@@ -318,6 +318,15 @@ def test_cifti_wf_with_resampled_midthickness(bold_file):
     assert 'resample_midthickness_fsLR_wf' not in names
 
 
+def test_wb_vol_surf_wf_names():
+    """The series on the native surfaces has a name whose extension is ``.func.gii``."""
+    from fmripost.workflows.surfaces import init_wb_vol_surf_wf
+
+    workflow = init_wb_vol_surf_wf(omp_nthreads=1, mem_gb=1.0)
+    for name in ('volume_to_surface', 'metric_dilate'):
+        assert workflow.get_node(name).inputs.out_file == 'bold.func.gii'
+
+
 def test_wb_vol_surf_wf_without_dilation():
     from fmripost.workflows.surfaces import init_wb_vol_surf_wf
 
