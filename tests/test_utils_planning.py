@@ -860,8 +860,20 @@ def test_plan_cifti_failures(cifti_files, monkeypatch):
     ('density', 'resolution', 'surface_density'),
     [('91k', '02', '32k'), ('170k', '06', '59k')],
 )
-def test_fetch_cifti_files(monkeypatch, density, resolution, surface_density):
-    """The queries are GenerateCifti's."""
+@pytest.mark.parametrize(
+    ('label_suffix', 'tried'),
+    [('mask', ['mask']), ('dparc', ['mask', 'dparc'])],
+    ids=['templateflow26', 'templateflow25'],
+)
+def test_fetch_cifti_files(
+    monkeypatch,
+    density,
+    resolution,
+    surface_density,
+    label_suffix,
+    tried,
+):
+    """The files are GenerateCifti's, by their names in either TemplateFlow version."""
     from templateflow import api
 
     queries = []
@@ -871,11 +883,14 @@ def test_fetch_cifti_files(monkeypatch, density, resolution, surface_density):
         if query['suffix'] == 'dseg':
             return '/tf/dseg.nii.gz'
 
-        return [f'/tf/hemi-{query["hemi"]}_dparc.label.gii']
+        if query['suffix'] != label_suffix:
+            return []
+
+        return [f'/tf/hemi-{query["hemi"]}_labels.label.gii']
 
     monkeypatch.setattr(api, 'get', get)
     assert planning._fetch_cifti_files(density) == {
-        'dparc': {'L': '/tf/hemi-L_dparc.label.gii', 'R': '/tf/hemi-R_dparc.label.gii'},
+        'dparc': {'L': '/tf/hemi-L_labels.label.gii', 'R': '/tf/hemi-R_labels.label.gii'},
         'dseg': '/tf/dseg.nii.gz',
     }
     assert queries == [
@@ -886,10 +901,11 @@ def test_fetch_cifti_files(monkeypatch, density, resolution, surface_density):
                     'density': surface_density,
                     'hemi': hemi,
                     'desc': 'nomedialwall',
-                    'suffix': 'dparc',
+                    'suffix': suffix,
                 },
             )
             for hemi in ('L', 'R')
+            for suffix in tried
         ),
         ('MNI152NLin6Asym', {'suffix': 'dseg', 'atlas': 'HCP', 'resolution': resolution}),
     ]

@@ -819,13 +819,7 @@ def _fetch_cifti_files(density: str) -> dict:
     resolution, surface_density = _CIFTI_FILES[density]
     dparc = {
         hemi: _single_file(
-            api.get(
-                'fsLR',
-                density=surface_density,
-                hemi=hemi,
-                desc='nomedialwall',
-                suffix='dparc',
-            ),
+            _get_medial_wall_labels(surface_density, hemi),
             f'hemi-{hemi} medial-wall labels of fsLR den-{surface_density}',
         )
         for hemi in ('L', 'R')
@@ -835,6 +829,15 @@ def _fetch_cifti_files(density: str) -> dict:
         f'HCP atlases of MNI152NLin6Asym res-{resolution}',
     )
     return {'dparc': dparc, 'dseg': dseg}
+
+
+def _get_medial_wall_labels(density: str, hemi: str):
+    """Query fsLR's medial-wall labels by their TemplateFlow 2.0 name, then the older one."""
+    from templateflow import api
+
+    query = {'density': density, 'hemi': hemi, 'desc': 'nomedialwall'}
+    # templateflow < 26 only knows dparc, and templateflow 27 will only know mask
+    return api.get('fsLR', suffix='mask', **query) or api.get('fsLR', suffix='dparc', **query)
 
 
 def _single_file(found, description: str) -> str:

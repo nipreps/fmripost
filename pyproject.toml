@@ -26,7 +26,7 @@ dependencies = [
   # TEMPORARY: the head of nipreps/nipost#22 (find_transform_chain), until it is in a
   # nipost release; then restore "nipost[bids] >= <that release>". PyPI rejects direct
   # references, so fmripost can't be released while this pin is here.
-  "nipost[bids] @ git+https://github.com/nipreps/nipost.git@54bbbd64a6ac2c97c0681a4e6d75921f4b22a10a",
+  "nipost[bids] @ git+https://github.com/nipreps/nipost.git@62bd339be05535b1ef8b6fe383d0a551e29260a0",
   "nipype >= 1.12.0",
   "nireports >= 26.1.0",
   "nitransforms >= 25.0.1",
