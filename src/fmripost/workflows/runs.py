@@ -5,7 +5,9 @@ arguments. Messages go to NiPype's ``nipype.workflow`` logger.
 
 .. autofunction:: bold_filters
 .. autofunction:: collect_bold_files
+.. autofunction:: estimate_datasink_mem_gb
 .. autofunction:: init_space_buffers
+.. autofunction:: output_shape
 .. autofunction:: resolve_generation
 .. autofunction:: space_sources
 .. autofunction:: warn_or_raise
@@ -713,6 +715,84 @@ def target_shape(target, boldref=None):
     extent = world.max(axis=1) - world.min(axis=1)
     zooms = np.array(nb.load(boldref).header.get_zooms()[:3])
     return tuple(int(size) + 1 for size in np.ceil(extent / zooms))
+
+
+def output_shape(plan, run_inputs, n_volumes: int = 1) -> tuple[int, ...] | None:
+    """Return the shape of a series (or a map) in an output space.
+
+    For :func:`estimate_datasink_mem_gb`: the grid of a volume space, or the vertices of
+    the larger hemisphere of a surface space, and the number of volumes. ``None`` for
+    CIFTI files, which datasinks copy without reading.
+    """
+    import nibabel as nb
+
+    from fmripost.workflows.resampling import get_target_grid
+
+    if plan.kind == 'cifti':
+        return None
+
+    if plan.kind == 'surface':
+        if plan.action == 'collect':
+            files = plan.bold
+        else:
+            files = plan.template_files.get('sphere') or run_inputs.surfaces['midthickness']
+
+        return (max(_n_vertices(path) for path in files.values()), n_volumes)
+
+    if plan.action == 'collect':
+        grid = nb.load(plan.bold).shape
+    else:
+        target = get_target_grid(plan, run_inputs)
+        grid = target_shape(target, run_inputs.boldrefs.get('run'))
+
+    return (*(int(size) for size in grid[:3]), n_volumes)
+
+
+def _n_vertices(gifti_file) -> int:
+    """Read the number of vertices of a GIFTI file from its first data array's attributes.
+
+    Without parsing the file, which may hold a long series.
+    """
+    head = b''
+    with open(gifti_file, 'rb') as fobj:
+        while chunk := fobj.read(65536):
+            head += chunk
+            if match := re.search(rb'\bDim0="(\d+)"', head):
+                return int(match.group(1))
+
+    raise ValueError(f'{gifti_file} has no data array.')
+
+
+def estimate_datasink_mem_gb(shape: Iterable[int] | None = None) -> float:
+    """Estimate the peak memory, in GB, of writing out one derivative.
+
+    A datasink takes what Python and its imports do, plus the file it reads whole:
+
+    - a NIfTI file, whose header it corrects: ``shape`` is that of the whole image
+      (see :func:`output_shape`);
+    - a GIFTI file, one hemisphere at a time: ``shape`` is ``(n_vertices, n_volumes)``.
+
+    It copies CIFTI files, figures and tables without holding them (no ``shape``).
+    Data are taken to be float32. Without an estimate, *Nipype* assumes 0.2 GB for any
+    node, and runs as many at once as there are processors.
+
+    Examples
+    --------
+    >>> round(estimate_datasink_mem_gb((110, 110, 72, 243)), 2)
+    0.99
+    >>> round(estimate_datasink_mem_gb((32492, 243)), 2)
+    0.23
+    >>> estimate_datasink_mem_gb()
+    0.2
+
+    """
+    import math
+
+    base = 0.2
+    if shape is None:
+        return base
+
+    return base + 4 * math.prod(int(size) for size in shape) / 1024**3
 
 
 def space_sources(space_plan, *, bold_file, run_inputs, run_plan=None):

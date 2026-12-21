@@ -11,9 +11,11 @@ from fmripost.utils.planning import RunPlan, SpacePlan
 from fmripost.workflows.runs import (
     bold_filters,
     clean_datasinks,
+    estimate_datasink_mem_gb,
     fmriprep_dirs,
     init_space_buffers,
     log_run_inputs,
+    output_shape,
     space_sources,
     warn_or_raise,
 )
@@ -248,3 +250,77 @@ def test_estimator_methods(tmp_path):
         'fieldmap': _fieldmap(fmap / 'sub-01_fmapid-auto00001_desc-preproc_fieldmap.nii.gz'),
     }
     assert estimator_methods(run_inputs=run_inputs) == {}
+
+
+def _gifti(path, n_vertices, n_arrays=2):
+    import nibabel as nb
+    import numpy as np
+
+    arrays = [
+        nb.gifti.GiftiDataArray(np.zeros(n_vertices, dtype='float32')) for _ in range(n_arrays)
+    ]
+    nb.GiftiImage(darrays=arrays).to_filename(path)
+    return str(path)
+
+
+def test_estimate_datasink_mem_gb():
+    # Files that are copied need no more than Python and its imports
+    assert estimate_datasink_mem_gb() == 0.2
+    # Peaks measured with 243 volumes: 1.04 GB for the volume, 0.36 GB for the surface
+    assert estimate_datasink_mem_gb((110, 110, 72, 243)) == pytest.approx(1.04, abs=0.1)
+    assert estimate_datasink_mem_gb((170000, 243)) == pytest.approx(0.36, abs=0.05)
+
+
+def test_output_shape(tmp_path):
+    import nibabel as nb
+    import numpy as np
+
+    bold = str(tmp_path / 'bold.nii.gz')
+    nb.Nifti1Image(np.zeros((4, 5, 6, 7), dtype='float32'), np.eye(4)).to_filename(bold)
+    surfs = {
+        'L': _gifti(tmp_path / 'hemi-L.func.gii', 10),
+        'R': _gifti(tmp_path / 'hemi-R.func.gii', 12),
+    }
+    run_inputs = SimpleNamespace(surfaces={'midthickness': surfs}, boldrefs={'run': bold})
+
+    volume = SpacePlan(space='T1w', spec={}, action='collect', kind='anat', bold=bold)
+    assert output_shape(volume, run_inputs) == (4, 5, 6, 1)
+    boldref = SpacePlan(space='func', spec={}, action='generate', kind='func')
+    assert output_shape(boldref, run_inputs, 7) == (4, 5, 6, 7)
+
+    # The larger hemisphere, from the series, or the surface it is generated on
+    collected = SpacePlan(
+        space='fsnative',
+        spec={},
+        action='collect',
+        kind='surface',
+        bold=surfs,
+    )
+    assert output_shape(collected, run_inputs, 7) == (12, 7)
+    generated = SpacePlan(space='fsnative', spec={}, action='generate', kind='surface')
+    assert output_shape(generated, run_inputs) == (12, 1)
+    spheres = {hemi: _gifti(tmp_path / f'{hemi}.surf.gii', 20) for hemi in 'LR'}
+    template = SpacePlan(
+        space='fsLR',
+        spec={'den': '32k'},
+        action='generate',
+        kind='surface',
+        template_files={'sphere': spheres},
+    )
+    assert output_shape(template, run_inputs) == (20, 1)
+
+    cifti = SpacePlan(space='fsLR', spec={'den': '91k'}, action='generate', kind='cifti')
+    assert output_shape(cifti, run_inputs) is None
+
+
+def test_output_shape_no_data(tmp_path):
+    empty = _gifti(tmp_path / 'empty.func.gii', 1, n_arrays=0)
+    plan = SpacePlan(
+        space='fsnative',
+        spec={},
+        action='collect',
+        kind='surface',
+        bold={'L': empty, 'R': empty},
+    )
+    with pytest.raises(ValueError, match='has no data array'):
+        output_shape(plan, None)
