@@ -127,8 +127,10 @@ class SpacePlan:
     #: How a generated volume series is made:
     #:
     #: - ``'single'``: the raw series, resampled in one step;
-    #: - ``'echoes'`` (multi-echo): each raw echo, resampled in one step, combined with
-    #:   fMRIPrep's echo-combination weights, resampled to the target;
+    #: - ``'echoes'`` (multi-echo): each raw echo, resampled to the BOLD reference in one
+    #:   step and combined there with fMRIPrep's echo-combination weights; the combined
+    #:   series is then resampled to the target, as fMRIPrep does. The data of a space
+    #:   other than the BOLD reference are interpolated twice;
     #: - ``'boldref'`` (multi-echo, without raw echoes): the combined series in the BOLD
     #:   reference (:attr:`boldref_bold`, or fMRIPrep's echoes combined there with the
     #:   weights), resampled to the target. The data are interpolated twice;
@@ -521,12 +523,14 @@ def plan_run(
     - ``func``/``boldref``: the run's coregistration BOLD reference.
 
     A multi-echo space is generated from the raw echoes when they and fMRIPrep's
-    echo-combination weights are there (``source='echoes'``): each echo is resampled in
-    one step, and they are combined with the weights in the target space. Otherwise it
-    is made in the BOLD reference (``source='boldref'``), from fMRIPrep's combined
-    series there or its echoes combined with the weights, and resampled to the target
-    with the coregistration and the chain only; the data are then interpolated twice,
-    which is logged as a warning.
+    echo-combination weights are there (``source='echoes'``): each echo is resampled to
+    the BOLD reference in one step, they are combined there with the weights, and the
+    combined series is resampled to the target with the coregistration and the chain
+    only, as fMRIPrep resamples multi-echo series. Otherwise the combined series in the
+    BOLD reference is fMRIPrep's, or its echoes combined with the weights
+    (``source='boldref'``, logged as a warning), and it is resampled to the target in
+    the same way. Either way, the data of a space other than the BOLD reference are
+    interpolated twice.
 
     A surface space is collected when fMRIPrep wrote its BOLD surfaces for both
     hemispheres. Otherwise it is generated: sampled from the series in the anatomical
@@ -932,8 +936,9 @@ def _plan_volume(
     if source == 'boldref':
         LOGGER.warning(
             f'{plan.key} of {Path(run_inputs.bold_file).name} is made from the combined '
-            "series in fMRIPrep's BOLD reference, without the raw echoes: its data are "
-            'interpolated twice (by fMRIPrep, then here).'
+            "series in fMRIPrep's BOLD reference, without the raw echoes: fMRIPrep's "
+            'processing of the echoes is kept as it is, and the data are interpolated '
+            'twice (by fMRIPrep, then here).'
         )
 
     return plan, []
@@ -946,7 +951,11 @@ def _multi_echo_route(
     kind: str,
     has_raw_bold: bool,
 ) -> tuple[str, str | None, list[str]]:
-    """Choose how a multi-echo space is generated: from the raw echoes, or in the BOLD reference.
+    """Choose what a multi-echo space is generated from: the raw echoes, or fMRIPrep's outputs.
+
+    Both routes combine the echoes in the BOLD reference and resample the combined
+    series to the target. They differ in where the series in the BOLD reference comes
+    from: the raw echoes, resampled here, or fMRIPrep's outputs there.
 
     Returns
     -------
@@ -1418,9 +1427,9 @@ def _missing_for_generation(
             ('anatomical brain mask', run_inputs.anat.get('mask')),
         ]
 
-    # The run's BOLD reference is the target grid of func spaces, and gives the
-    # resolution of native-resolution spaces
-    if kind != 'template' or is_native_resolution(spec):
+    # The run's BOLD reference is the target grid of func spaces, gives the resolution
+    # of native-resolution spaces, and is where raw echoes are combined
+    if kind != 'template' or is_native_resolution(spec) or source == 'echoes':
         required.append(('coregistration BOLD reference', run_inputs.boldrefs.get('run')))
 
     return [name for name, value in required if not value]

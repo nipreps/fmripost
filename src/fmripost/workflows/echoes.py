@@ -1,20 +1,26 @@
 """Generate output spaces of multi-echo runs, combining the echoes with fMRIPrep's weights.
 
-Two routes, chosen per space by :func:`~fmripost.utils.planning.plan_run`
-(:attr:`~fmripost.utils.planning.SpacePlan.source`):
+As fMRIPrep does, the echoes are combined in the BOLD reference, and the combined series
+is resampled to each other space (:func:`init_boldref_resample_wf`), so the data of
+those spaces are interpolated twice. Two routes, chosen per space by
+:func:`~fmripost.utils.planning.plan_run`
+(:attr:`~fmripost.utils.planning.SpacePlan.source`), give the series in the BOLD
+reference:
 
 ``echoes``
-    Each raw echo is validated and slice-timing corrected (once per run), and resampled
-    to the target in one step, as a single-echo series is. fMRIPrep's echo-combination
-    weights are resampled with the coregistration and the chain to the target (they are
-    in the BOLD reference, where head motion and distortion are already corrected), and
-    combine the echoes there (:func:`init_echo_combine_wf`).
+    Each raw echo is validated and slice-timing corrected, and resampled to the BOLD
+    reference in one step, as a single-echo series is. fMRIPrep's echo-combination
+    weights, which are in the BOLD reference, combine the echoes there
+    (:func:`init_echo_combine_wf`).
 
 ``boldref``
-    Without the raw echoes, the combined series in the BOLD reference (fMRIPrep's, or
-    its echoes combined there with the weights; :func:`init_boldref_combine_wf`) is
-    resampled to the target (:func:`init_boldref_resample_wf`). The data are then
-    interpolated twice.
+    Without the raw echoes, the combined series in the BOLD reference is fMRIPrep's, or
+    its echoes combined there with the weights (:func:`init_boldref_combine_wf`).
+
+:func:`init_echo_combine_wf` can also combine echoes in another space, with the weights
+resampled to it. Nothing here does: on real data, a series combined in a template space
+differed from one combined in the BOLD reference where the weights change from voxel to
+voxel (at the edge of the brain, and where tedana drops late echoes).
 
 .. autofunction:: init_echo_combine_wf
 .. autofunction:: init_boldref_combine_wf
@@ -156,13 +162,20 @@ def init_echo_combine_wf(
         (inputnode, outputnode, [('bold_mask', 'bold_mask')]),
     ])  # fmt:skip
 
-    target_name = 'its BOLD reference' if plan.kind == 'func' else plan.key
-    workflow.__desc__ = (
-        f'Each of the {n_echoes} echoes was resampled to {target_name} in this way, '
-        "and they were combined there with *fMRIPrep*'s echo-combination weights, "
-        'which were resampled to the same grid with linear interpolation and '
-        'renormalized to sum to 1 in each voxel.\n'
-    )
+    if plan.kind == 'func':
+        workflow.__desc__ = (
+            f'Each of the {n_echoes} echoes was resampled to its BOLD reference in this '
+            "way, and they were combined there with *fMRIPrep*'s echo-combination "
+            'weights.\n'
+        )
+    else:
+        workflow.__desc__ = (
+            f'Each of the {n_echoes} echoes was resampled to {plan.key} in this way, '
+            "and they were combined there with *fMRIPrep*'s echo-combination weights, "
+            'which were resampled to the same grid with linear interpolation and '
+            'renormalized to sum to 1 in each voxel.\n'
+        )
+
     return workflow
 
 
@@ -218,6 +231,8 @@ def init_boldref_resample_wf(
 
     Head motion and distortion are already corrected in the BOLD reference, so only the
     coregistration and the chain to the target are applied, with cubic interpolation.
+    The series is fMRIPrep's (``source='boldref'``), or the raw echoes resampled to the
+    BOLD reference and combined there (``source='echoes'``).
 
     Inputs
     ------
@@ -237,7 +252,7 @@ def init_boldref_resample_wf(
     from fmripost.interfaces.nipost import NiPostResampleImage
     from fmripost.workflows.resampling import _nipost_version
 
-    if plan.action != 'generate' or plan.source != 'boldref':
+    if plan.action != 'generate' or plan.source not in ('boldref', 'echoes'):
         raise ValueError(f'{plan.key} is not planned to be generated in the BOLD reference.')
 
     workflow = Workflow(name=name)
@@ -268,11 +283,21 @@ def init_boldref_resample_wf(
     ])  # fmt:skip
 
     target_name = 'its BOLD reference' if plan.kind == 'func' else plan.key
-    workflow.__desc__ = (
-        f'As the raw echoes were not available, the combined BOLD series in the BOLD '
-        f'reference was resampled to {target_name} with *nipost* {_nipost_version()}, '
-        "with *fMRIPrep*'s coregistration and normalization transforms. Its data were "
-        'therefore interpolated twice: by *fMRIPrep* into the BOLD reference, and again '
-        'into the output space.\n'
-    )
+    if plan.source == 'echoes':
+        workflow.__desc__ = (
+            f'The combined BOLD series was resampled from the BOLD reference to '
+            f"{target_name} with *nipost* {_nipost_version()}, with *fMRIPrep*'s "
+            'coregistration and normalization transforms, as *fMRIPrep* resamples '
+            'multi-echo series. Its data were therefore interpolated twice: into the '
+            'BOLD reference, and again into the output space.\n'
+        )
+    else:
+        workflow.__desc__ = (
+            f'As the raw echoes were not available, the combined BOLD series in the BOLD '
+            f'reference was resampled to {target_name} with *nipost* {_nipost_version()}, '
+            "with *fMRIPrep*'s coregistration and normalization transforms. Its data were "
+            'therefore interpolated twice: by *fMRIPrep* into the BOLD reference, and '
+            'again into the output space.\n'
+        )
+
     return workflow

@@ -328,10 +328,23 @@ def test_boldref_workflows(echo_files, tmp_path):
     assert resample_wf.get_node('resample_mask').inputs.order == 0
     assert 'interpolated twice' in resample_wf.__desc__
 
+    assert 'raw echoes were not available' in resample_wf.__desc__
+
+    # The raw echoes, combined in the BOLD reference, are resampled in the same way
+    from_raw_wf = init_boldref_resample_wf(
+        run_inputs=run_inputs,
+        plan=_mni6(tmp_path, 'echoes'),
+        target=TargetGrid(fixed_image=run_inputs.boldrefs['run']),
+    )
+    assert from_raw_wf.get_node('resample').inputs.transforms == resample.inputs.transforms
+    assert 'as *fMRIPrep* resamples multi-echo series' in from_raw_wf.__desc__
+    assert 'interpolated twice' in from_raw_wf.__desc__
+    assert 'not available' not in from_raw_wf.__desc__
+
     with pytest.raises(ValueError, match='not planned to be generated in the BOLD reference'):
         init_boldref_resample_wf(
             run_inputs=run_inputs,
-            plan=_mni6(tmp_path, 'echoes'),
+            plan=_mni6(tmp_path, 'single'),
             target=TargetGrid(fixed_image=run_inputs.boldrefs['run']),
         )
 
@@ -375,7 +388,7 @@ def _buffers(echo_files, tmp_path, monkeypatch, plans, *, from_raw=True, **kwarg
 
 
 def test_space_buffers_from_echoes(echo_files, tmp_path, monkeypatch):
-    """Each raw echo is resampled to the space, and they are combined there."""
+    """Each raw echo is resampled to the BOLD reference, and they are combined there."""
     func = SpacePlan('func', {}, 'generate', 'func', source='echoes')
     workflow, buffers = _buffers(echo_files, tmp_path, monkeypatch, [func])
 
@@ -392,7 +405,66 @@ def test_space_buffers_from_echoes(echo_files, tmp_path, monkeypatch):
     assert workflow.__desc__.count('not slice-time corrected') == 1
     assert workflow.__desc__.count('resampled to its BOLD reference in a single step') == 1
     assert 'Each of the 3 echoes' in workflow.__desc__
+    assert 'interpolated twice' not in workflow.__desc__
+    assert not any(name.startswith('boldref_') for name in names)
     assert set(buffers) == {'func'}
+
+
+def test_space_buffers_from_echoes_other_spaces(echo_files, tmp_path, monkeypatch):
+    """The echoes are combined in the BOLD reference once, then resampled to each space."""
+    combined = _write(tmp_path / 'anat.nii.gz', np.zeros(SHAPE))
+    mni6 = _mni6(tmp_path, 'echoes')
+    t1w = SpacePlan('T1w', {}, 'generate', 'anat', source='echoes')
+    workflow, buffers = _buffers(
+        echo_files,
+        tmp_path,
+        monkeypatch,
+        [mni6, t1w],
+        anat={'t1w_preproc': combined, 'mask': combined},
+    )
+
+    names = workflow.list_node_names()
+    # No echo is resampled to an output space: the BOLD reference is made for them
+    for index in (1, 2, 3):
+        assert f'bold_func_echo{index}_wf.resample' in names
+
+    assert not any('echo1_wf' in name and 'MNI152NLin6Asym' in name for name in names)
+    assert [name for name in names if name.endswith('.combine')] == [
+        'echo_combine_func_wf.combine'
+    ]
+    assert 'boldref_MNI152NLin6Asym_res_2_wf.resample' in names
+    assert 'boldref_MNI152NLin6Asym_res_2_wf.resample_mask' in names
+    assert 'boldref_T1w_wf.gen_ref' in names
+    resample = workflow.get_node('boldref_MNI152NLin6Asym_res_2_wf').get_node('resample')
+    assert resample.inputs.transforms == [
+        str(tmp_path / 'run2anat.txt'),
+        str(tmp_path / 'anat2mni6.h5'),
+    ]
+    # The weights are applied in the BOLD reference, as they are
+    from nipype.interfaces.base import isdefined
+
+    weights = workflow.get_node('echo_combine_func_wf').get_node('resample_weights')
+    assert not isdefined(weights.inputs.transforms)
+    assert workflow.__desc__.count('resampled to its BOLD reference in a single step') == 1
+    assert workflow.__desc__.count('as *fMRIPrep* resamples multi-echo series') == 2
+    assert set(buffers) == {'MNI152NLin6Asym:res-2', 'T1w'}
+
+
+def test_space_buffers_from_echoes_func_and_template(echo_files, tmp_path, monkeypatch):
+    """A requested BOLD reference is the series the other spaces are resampled from."""
+    func = SpacePlan('func', {}, 'generate', 'func', source='echoes')
+    workflow, buffers = _buffers(
+        echo_files,
+        tmp_path,
+        monkeypatch,
+        [func, _mni6(tmp_path, 'echoes')],
+    )
+    names = workflow.list_node_names()
+    assert [name for name in names if name.endswith('.combine')] == [
+        'echo_combine_func_wf.combine'
+    ]
+    assert 'boldref_MNI152NLin6Asym_res_2_wf.resample' in names
+    assert set(buffers) == {'func', 'MNI152NLin6Asym:res-2'}
 
 
 def test_space_buffers_from_boldref(echo_files, tmp_path, monkeypatch):
