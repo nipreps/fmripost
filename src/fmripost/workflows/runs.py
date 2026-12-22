@@ -134,7 +134,9 @@ def init_space_buffers(
     """Add one buffer per planned space, holding its BOLD series.
 
     Collected spaces get fMRIPrep's files. Generated volumes share one validated,
-    slice-timing corrected series, resampled into each space in one step. Generated
+    slice-timing corrected series, resampled into each space in one step. The echoes of
+    a multi-echo run are combined in the BOLD reference, and the combined series is
+    resampled into each other space (see :mod:`fmripost.workflows.echoes`). Generated
     surfaces are sampled from the series in the anatomical reference, and a generated
     CIFTI file combines fsLR and MNI152NLin6Asym series (see
     :mod:`fmripost.workflows.surfaces`). ``layout``, ``force``, ``ignore`` and
@@ -417,13 +419,23 @@ def _connect_echo_spaces(
 ):
     """Generate multi-echo spaces from the raw echoes (``source='echoes'``).
 
-    Each echo is validated and slice-timing corrected once, and resampled to each space
-    in one step; the echoes are combined there with fMRIPrep's weights.
+    As fMRIPrep does: each echo is validated and slice-timing corrected, and resampled to
+    the BOLD reference in one step; the echoes are combined there with fMRIPrep's
+    weights; and the combined series is resampled to every other space with the
+    coregistration and the chain to it. The BOLD reference is made whether or not it is
+    one of ``plans``.
     """
+    import nibabel as nb
     from nipype.interfaces import utility as niu
 
     from fmripost.interfaces.echoes import check_echo_weights, read_echo_time
-    from fmripost.workflows.echoes import _combine_mem_gb, init_echo_combine_wf
+    from fmripost.interfaces.nipost import estimate_resample_mem_gb
+    from fmripost.utils.planning import SpacePlan
+    from fmripost.workflows.echoes import (
+        _combine_mem_gb,
+        init_boldref_resample_wf,
+        init_echo_combine_wf,
+    )
     from fmripost.workflows.resampling import get_target_grid, init_bold_minimal_wf
 
     echoes = list(run_inputs.raw_echoes)
@@ -431,7 +443,13 @@ def _connect_echo_spaces(
         run_inputs.echo_weights,
         [read_echo_time(echo) for echo in echoes],
     )
-    minimal_wfs = []
+    func_plan = next(
+        (space_plan for space_plan in plans if space_plan.kind == 'func'),
+        SpacePlan('func', {}, 'generate', 'func', internal=True, source='echoes'),
+    )
+    func_target = get_target_grid(func_plan, run_inputs)
+    merge = pe.Node(niu.Merge(len(echoes)), name='merge_echoes_func')
+    echo_wfs = []
     for index, echo in enumerate(echoes, start=1):
         minimal_wf = init_bold_minimal_wf(
             bold_file=echo,
@@ -440,55 +458,72 @@ def _connect_echo_spaces(
             stc_skip_vols=generation.stc_skip_vols,
             name=f'bold_minimal_echo{index}_wf',
         )
-        minimal_wfs.append(minimal_wf)
-
-    # Every echo is processed alike: describe it once
-    absorb_desc(workflow, minimal_wfs[0])
-    for minimal_wf in minimal_wfs[1:]:
-        minimal_wf.__desc__ = ''
-
-    for space_plan in plans:
-        slug = space_slug(space_plan)
-        target = get_target_grid(space_plan, run_inputs)
-        merge = pe.Node(niu.Merge(len(echoes)), name=f'merge_echoes_{slug}')
-        echo_wfs = []
-        for index, (echo, minimal_wf) in enumerate(zip(echoes, minimal_wfs, strict=True), 1):
-            echo_wf = init_generate_wf(
-                plan=space_plan,
-                generation=generation,
-                bold_file=echo,
-                metadata=metadata,
-                run_inputs=run_inputs,
-                omp_nthreads=omp_nthreads,
-                name=f'bold_{slug}_echo{index}_wf',
-            )
-            echo_wfs.append(echo_wf)
-            workflow.connect([
-                (minimal_wf, echo_wf, [('outputnode.bold_minimal', 'inputnode.bold_minimal')]),
-                (echo_wf, merge, [('outputnode.bold', f'in{index}')]),
-            ])  # fmt:skip
-
-        absorb_desc(workflow, echo_wfs[0])
-        for echo_wf in echo_wfs[1:]:
+        echo_wf = init_generate_wf(
+            plan=func_plan,
+            generation=generation,
+            bold_file=echo,
+            metadata=metadata,
+            run_inputs=run_inputs,
+            omp_nthreads=omp_nthreads,
+            name=f'bold_func_echo{index}_wf',
+        )
+        echo_wfs.append(echo_wf)
+        workflow.connect([
+            (minimal_wf, echo_wf, [('outputnode.bold_minimal', 'inputnode.bold_minimal')]),
+            (echo_wf, merge, [('outputnode.bold', f'in{index}')]),
+        ])  # fmt:skip
+        # Every echo is processed alike: describe the first one only
+        if index == 1:
+            absorb_desc(workflow, minimal_wf)
+            absorb_desc(workflow, echo_wf)
+        else:
+            minimal_wf.__desc__ = ''
             echo_wf.__desc__ = ''
 
-        combine_wf = init_echo_combine_wf(
-            n_echoes=len(echoes),
-            weights_file=run_inputs.echo_weights,
-            weight_volumes=volumes,
+    combine_wf = init_echo_combine_wf(
+        n_echoes=len(echoes),
+        weights_file=run_inputs.echo_weights,
+        weight_volumes=volumes,
+        run_inputs=run_inputs,
+        plan=func_plan,
+        target=func_target,
+        mem_gb=_combine_mem_gb(
+            (*target_shape(func_target, run_inputs.boldrefs.get('run')), _nvols(echoes[0]))
+        ),
+        name='echo_combine_func_wf',
+    )
+    absorb_desc(workflow, combine_wf)
+    workflow.connect([
+        (merge, combine_wf, [('out', 'inputnode.echo_bold')]),
+        (echo_wfs[0], combine_wf, [('outputnode.bold_mask', 'inputnode.bold_mask')]),
+    ])  # fmt:skip
+
+    for space_plan in plans:
+        if space_plan.kind == 'func':
+            workflow.connect([
+                (combine_wf, buffers[space_plan.key], [
+                    ('outputnode.bold', 'bold'),
+                    ('outputnode.bold_mask', 'bold_mask'),
+                ]),
+            ])  # fmt:skip
+            continue
+
+        target = get_target_grid(space_plan, run_inputs)
+        resample_wf = init_boldref_resample_wf(
             run_inputs=run_inputs,
             plan=space_plan,
             target=target,
-            mem_gb=_combine_mem_gb(
-                (*target_shape(target, run_inputs.boldrefs.get('run')), _nvols(echoes[0]))
+            omp_nthreads=omp_nthreads,
+            mem_gb=estimate_resample_mem_gb(
+                (*nb.load(run_inputs.boldrefs['run']).shape[:3], _nvols(echoes[0])),
+                target_shape(target, run_inputs.boldrefs.get('run')),
             ),
-            name=f'echo_combine_{slug}_wf',
+            name=f'boldref_{space_slug(space_plan)}_wf',
         )
-        absorb_desc(workflow, combine_wf)
+        absorb_desc(workflow, resample_wf)
         workflow.connect([
-            (merge, combine_wf, [('out', 'inputnode.echo_bold')]),
-            (echo_wfs[0], combine_wf, [('outputnode.bold_mask', 'inputnode.bold_mask')]),
-            (combine_wf, buffers[space_plan.key], [
+            (combine_wf, resample_wf, [('outputnode.bold', 'inputnode.bold_boldref')]),
+            (resample_wf, buffers[space_plan.key], [
                 ('outputnode.bold', 'bold'),
                 ('outputnode.bold_mask', 'bold_mask'),
             ]),

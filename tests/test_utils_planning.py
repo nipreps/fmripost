@@ -132,7 +132,7 @@ def test_plan_multi_echo_collects():
 
 
 def test_plan_multi_echo_from_echoes():
-    """With the raw echoes and fMRIPrep's weights, each echo is resampled in one step."""
+    """With the raw echoes and fMRIPrep's weights, a space is made from the raw echoes."""
     run_inputs = _run_inputs(preproc=_preproc('MNI152NLin6Asym:res-2', 'func'), **ECHOES)
     plan = plan_run(run_inputs, [MNI09], has_raw_bold=True, multi_echo=True)
 
@@ -170,6 +170,15 @@ def test_plan_multi_echo_from_boldref(caplog):
     )
     plan = plan_run(run_inputs, [MNI09], has_raw_bold=True, multi_echo=True)
     assert plan.outputs[0].source == 'boldref'
+
+    # So do raw echoes without the grid of the BOLD reference, where they are combined
+    run_inputs = _run_inputs(preproc=_preproc('func'), boldrefs={}, **ECHOES)
+    mni09_res2 = ('MNI152NLin2009cAsym', {'res': '2'})
+    plan = plan_run(run_inputs, [mni09_res2], has_raw_bold=True, multi_echo=True)
+    assert plan.outputs[0].source == 'boldref'
+    run_inputs = _run_inputs(boldrefs={}, **{**ECHOES, 'echoes': ()})
+    with pytest.raises(ValueError, match='from the raw echoes: coregistration BOLD reference'):
+        plan_run(run_inputs, [mni09_res2], has_raw_bold=True, multi_echo=True)
 
 
 def test_plan_multi_echo_fails():
