@@ -101,6 +101,25 @@ def test_bold_filters(caplog):
     assert bids_filters == {'task': 'rest', 'run': 1}
 
 
+@pytest.mark.parametrize(
+    ('option', 'filters', 'expected', 'warns'),
+    [
+        ({'session_label': ['pre']}, {'session': 'pre'}, {'session': ['pre']}, False),
+        ({'session_label': ['pre']}, {'session': ['post']}, {'session': ['pre']}, True),
+        ({'session_label': ['a', 'b']}, {'session': ['b', 'a']}, {'session': ['a', 'b']}, False),
+        ({'session_label': None}, {'session': 'pre'}, {'session': 'pre'}, False),
+        ({'echo_idx': 2}, None, {'echo': 2}, False),
+        ({'echo_idx': 2}, {'echo': 1}, {'echo': 2}, True),
+    ],
+)
+def test_bold_filters_session_and_echo(caplog, option, filters, expected, warns):
+    """--session-label and --echo-idx win over the filter file, with a warning."""
+    with caplog.at_level(logging.WARNING, logger='nipype.workflow'):
+        assert bold_filters('01', bids_filters=filters, **option) == {'subject': '01', **expected}
+
+    assert ('overrides the' in caplog.text) == warns
+
+
 def test_bold_filters_defaults():
     assert bold_filters('01') == {'subject': '01'}
 
@@ -176,6 +195,7 @@ def test_collect_bold_files_derivatives_only(tmp_path, monkeypatch):
                 'fmriprep_dir': tmp_path,
                 'processing_space': ('MNI152NLin6Asym', {'res': '2'}),
                 'filters': {'subject': '01', 'task': 'rest'},
+                'echo_idx': None,
             },
         )
     ]
@@ -204,6 +224,19 @@ def test_collect_bold_files_raw(tmp_path):
     assert found == ['sub-01_task-rest_echo-1_bold.nii.gz']
     assert layout.query['subject'] == '01'
     assert layout.query['suffix'] == 'bold'
+    assert not {'session', 'echo'} & set(layout.query)
+
+    collect_bold_files(
+        '01',
+        bids_dir=tmp_path,
+        processing_space=('func', {}),
+        layout=layout,
+        derivatives={'fmriprep': str(tmp_path)},
+        session_label=['pre'],
+        echo_idx=2,
+    )
+    assert layout.query['session'] == ['pre']
+    assert layout.query['echo'] == 2
 
 
 def _fieldmap(path, raw_sources=None):
