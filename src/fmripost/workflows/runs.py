@@ -18,7 +18,7 @@ import dataclasses
 import json
 import logging
 import re
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from pathlib import Path
 
 import yaml
@@ -32,31 +32,50 @@ def bold_filters(
     *,
     bids_filters: dict | None = None,
     task_id: str | None = None,
+    session_label: Sequence[str] | None = None,
+    echo_idx: int | None = None,
 ) -> dict:
     """Build the BIDS filters that select a subject's BOLD runs.
 
     ``bids_filters`` (from ``--bids-filter-file``) are combined with the subject and,
-    when given, ``task_id`` (from ``--task-id``). If both set the task, ``task_id``
-    wins, so the command line can narrow a shared filter file without editing it.
-    ``bids_filters`` is not modified.
+    when given, ``task_id`` (from ``--task-id``), ``session_label`` (the labels of
+    ``--session-label``) and ``echo_idx`` (from ``--echo-idx``). If both set an entity,
+    the command line's value wins, so it can narrow a shared filter file without editing
+    it. ``bids_filters`` is not modified.
 
     Examples
     --------
     >>> bold_filters('01', bids_filters={'run': 1}, task_id='rest')
     {'run': 1, 'subject': '01', 'task': 'rest'}
+    >>> bold_filters('01', session_label=['pre', 'post'], echo_idx=2)
+    {'subject': '01', 'session': ['pre', 'post'], 'echo': 2}
 
     """
     filters = {**(bids_filters or {}), 'subject': subject_id}
-    if task_id:
-        if filters.get('task') not in (None, task_id):
+    options = (
+        ('task', '--task-id', task_id or None),
+        ('session', '--session-label', list(session_label) if session_label else None),
+        ('echo', '--echo-idx', echo_idx),
+    )
+    for entity, option, value in options:
+        if value is None:
+            continue
+
+        previous = filters.get(entity)
+        if previous is not None and _as_labels(previous) != _as_labels(value):
             LOGGER.warning(
-                f'--task-id {task_id!r} overrides the task filter in --bids-filter-file '
-                f'({filters["task"]!r}).'
+                f'{option} {value!r} overrides the {entity} filter in --bids-filter-file '
+                f'({previous!r}).'
             )
 
-        filters['task'] = task_id
+        filters[entity] = value
 
     return filters
+
+
+def _as_labels(value) -> set[str]:
+    """Return the labels of a filter value, which may be one label or a list, to compare."""
+    return {str(label) for label in (value if isinstance(value, list) else [value])}
 
 
 def collect_bold_files(
@@ -68,6 +87,8 @@ def collect_bold_files(
     derivatives: dict | None = None,
     bids_filters: dict | None = None,
     task_id: str | None = None,
+    session_label: Sequence[str] | None = None,
+    echo_idx: int | None = None,
 ) -> list[str]:
     """List the BOLD runs of a subject to postprocess.
 
@@ -77,10 +98,20 @@ def collect_bold_files(
     derivatives-only mode, there is one run per preprocessed BOLD series in
     ``processing_space``, in the fMRIPrep derivatives at ``bids_dir``. Both are
     restricted by :func:`bold_filters`.
+
+    With ``echo_idx`` (``--echo-idx``), only that echo of each multi-echo run is listed,
+    to be processed on its own, and runs without that echo are left out. In
+    derivatives-only mode, fMRIPrep must have written the echo's own series.
     """
     from fmripost.utils.collect import collect_runs, first_echoes
 
-    filters = bold_filters(subject_id, bids_filters=bids_filters, task_id=task_id)
+    filters = bold_filters(
+        subject_id,
+        bids_filters=bids_filters,
+        task_id=task_id,
+        session_label=session_label,
+        echo_idx=echo_idx,
+    )
 
     if derivatives:
         LOGGER.info('Raw+derivatives workflow mode enabled')
@@ -102,6 +133,7 @@ def collect_bold_files(
         fmriprep_dir=bids_dir,
         processing_space=processing_space,
         filters=filters,
+        echo_idx=echo_idx,
     )
 
 

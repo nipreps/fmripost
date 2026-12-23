@@ -1082,3 +1082,113 @@ def test_collect_run_goodvoxels_and_settings(tmp_path):
     inputs = collect_run(_raw(), fmriprep_dirs=[root], cifti_density='91k')
     assert inputs.fmriprep_settings == {'run_msmsulc': False, 'project_goodvoxels': True}
     assert collect_run(_raw(), fmriprep_dirs=[root]).fmriprep_settings == {}
+
+
+def _echo_func(echo):
+    """Return the outputs of fMRIPrep's ``--echo-idx``, all named with the echo."""
+    return [{**item, 'echo': echo} for item in FUNC_MINIMAL + FUNC_FULL_EXTRA]
+
+
+def test_collect_run_echo_idx_combined(tmp_path):
+    """One echo of a run fMRIPrep combined shares its transforms, not its series."""
+    from fmripost.utils.planning import plan_run
+
+    func = [
+        *FUNC_MINIMAL,
+        *FUNC_FULL_EXTRA,
+        {**RUN, 'desc': 'preproc', 'suffix': 'bold'},
+        {**RUN, 'space': 'boldref', 'suffix': 'T2starmap'},
+        {**RUN, 'desc': 'optcom', 'suffix': 'weights'},
+        {**RUN, 'space': 'fsLR', 'den': '91k', 'suffix': 'bold', 'extension': '.dtseries.nii'},
+    ]
+    root = _make(tmp_path, 'me', {'01': {'anat': ANAT, 'func': func}})
+    raw = tmp_path / 'raw' / 'sub-01' / 'func'
+    raw.mkdir(parents=True)
+    for echo in (1, 2, 3):
+        (raw / f'sub-01_task-rest_run-1_echo-{echo}_bold.nii.gz').write_text('')
+
+    bold_file = raw / 'sub-01_task-rest_run-1_echo-2_bold.nii.gz'
+    inputs = collect_run(
+        bold_file,
+        fmriprep_dirs=[root],
+        references=[('func', {})],
+        cifti_density='91k',
+        echo_idx=2,
+    )
+    assert not inputs.multi_echo
+    assert inputs.raw_echoes == inputs.echoes == ()
+    assert inputs.echo_weights is None
+    assert inputs.cifti is None
+    assert not [key for key, found in inputs.preproc.items() if 'bold' in found]
+    whole = collect_run(bold_file, fmriprep_dirs=[root])
+    assert whole.multi_echo
+    for name in ('hmc', 'coreg_chain', 'boldrefs', 'confounds', 'bold_mask'):
+        assert getattr(inputs, name)
+        assert getattr(inputs, name) == getattr(whole, name)
+
+    # The echo is generated from its raw series, as a single-echo run
+    plan = plan_run(inputs, [], processing_space=('func', {}), has_raw_bold=True)
+    assert plan.processing.action == 'generate'
+    assert plan.processing.source == 'single'
+
+
+def test_collect_run_echo_idx_own_outputs(tmp_path):
+    """The outputs of fMRIPrep's --echo-idx are preferred to the run's, and to other echoes'."""
+    func = [*FUNC_MINIMAL, *FUNC_FULL_EXTRA, *_echo_func(1), *_echo_func(2)]
+    root = _make(tmp_path, 'echoes', {'01': {'anat': ANAT, 'func': func}})
+    inputs = collect_run(
+        'sub-01/func/sub-01_task-rest_run-1_echo-2_bold.nii.gz',
+        fmriprep_dirs=[root],
+        echo_idx=2,
+    )
+    assert 'echo' not in inputs.entities
+    preproc = inputs.preproc['MNI152NLin6Asym:res-2']
+    collected = [
+        inputs.hmc,
+        *inputs.coreg_chain,
+        *inputs.boldrefs.values(),
+        inputs.confounds,
+        inputs.bold_mask,
+        *inputs.preproc_sidecars,
+        preproc['bold'],
+        preproc['mask'],
+    ]
+    assert all('_echo-2_' in Path(path).name for path in collected)
+
+
+def test_collect_run_echo_idx_me_output_echos(tmp_path):
+    """fMRIPrep's --me-output-echos series is the echo's series in the BOLD reference."""
+    func = [*FUNC_MINIMAL, *FUNC_FULL_EXTRA]
+    for echo in (1, 2):
+        func.append({**RUN, 'echo': echo, 'desc': 'preproc', 'suffix': 'bold'})
+
+    root = _make(tmp_path, 'me', {'01': {'anat': ANAT, 'func': func}})
+    expected = 'sub-01_task-rest_run-1_echo-2_desc-preproc_bold.nii.gz'
+    found = collect_runs('01', fmriprep_dir=root, processing_space=('func', {}), echo_idx=2)
+    assert _names(found) == [expected]
+    assert collect_runs('01', fmriprep_dir=root, echo_idx=2) == []
+
+    inputs = collect_run(found[0], fmriprep_dirs=[root], references=[('func', {})], echo_idx=2)
+    assert _names(inputs.preproc['func']) == {
+        'bold': expected,
+        'mask': 'sub-01_task-rest_run-1_desc-brain_mask.nii.gz',
+    }
+
+
+def test_collect_run_echo_idx_surfaces(tmp_path):
+    """The combined series on surfaces is not collected for one echo."""
+    func = [
+        *FUNC_MINIMAL,
+        *FUNC_FULL_EXTRA,
+        *_surface_bold('fsnative'),
+        *({**item, 'echo': 3} for item in _surface_bold('fsnative')),
+    ]
+    root = _make(tmp_path, 'fs', {'01': {'anat': ANAT + ANAT_SURFACES, 'func': func}})
+    for echo, collected in ((2, False), (3, True)):
+        inputs = collect_run(
+            f'sub-01/func/sub-01_task-rest_run-1_echo-{echo}_bold.nii.gz',
+            fmriprep_dirs=[root],
+            references=[('fsnative', {})],
+            echo_idx=echo,
+        )
+        assert ('fsnative' in inputs.preproc) == collected

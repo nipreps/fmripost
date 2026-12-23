@@ -454,6 +454,7 @@ def collect_runs(
     fmriprep_dir: Path,
     processing_space: tuple[str, dict],
     filters: dict | None = None,
+    echo_idx: int | None = None,
 ) -> list[str]:
     """List the preprocessed BOLD runs of a subject in the pipeline's processing space.
 
@@ -470,12 +471,16 @@ def collect_runs(
         ``('MNI152NLin6Asym', {'res': '2'})``.
     filters
         BIDS filters; only run-identifying entities are applied.
+    echo_idx
+        List the series fMRIPrep wrote of this echo, instead of those without an
+        ``echo`` entity: from fMRIPrep's ``--echo-idx``, or in the BOLD reference, its
+        ``--me-output-echos``.
     """
     entities = {key: value for key, value in (filters or {}).items() if key in RUN_ENTITIES}
     entities['subject'] = subject
     found = collect_derivatives(
         Path(fmriprep_dir),
-        spec={'runs': _pipeline_spec()['runs']},
+        spec=_for_echo({'runs': _pipeline_spec()['runs']}, echo_idx),
         entities=entities,
         params=_space_params(*canonical_reference(*processing_space)),
     )
@@ -492,6 +497,7 @@ def collect_run(
     cifti_density: str | None = None,
     filters: dict | None = None,
     anat_extra: bool = False,
+    echo_idx: int | None = None,
 ) -> RunInputs:
     """Collect the fMRIPrep derivatives of one BOLD run.
 
@@ -526,6 +532,12 @@ def collect_run(
     anat_extra
         Also collect FreeSurfer's segmentation (``aseg``) into ``anat``, when
         fMRIPrep ran FreeSurfer.
+    echo_idx
+        Collect the run's inputs to process this echo on its own (``--echo-idx``), as a
+        single-echo run; ``bold_file`` is then the echo's file. Only the echo's own
+        preprocessed series are collected, never the combined ones. The run's other
+        derivatives are those fMRIPrep wrote for the echo (with its ``--echo-idx``), or
+        else for the whole run, whose echoes share their transforms and masks.
 
     Raises
     ------
@@ -548,7 +560,8 @@ def collect_run(
         # Generated surfaces are sampled from the series in the anatomical reference
         references = _unique_references([*references, ('anat', {})])
 
-    raw_echoes = run_echoes(bold_file)
+    # An echo processed on its own is a single-echo run
+    raw_echoes = run_echoes(bold_file) if echo_idx is None else []
     merged: dict = {}
     for fmriprep_dir in fmriprep_dirs:
         found = _collect_one(
@@ -559,6 +572,7 @@ def collect_run(
             anat_extra=anat_extra,
             with_surfaces=with_surfaces,
             multi_echo=len(raw_echoes) > 1,
+            echo_idx=echo_idx,
         )
         merged = _merge(merged, found, fmriprep_dir)
 
@@ -593,6 +607,39 @@ def _unique_references(references: Iterable[tuple[str, dict]]) -> list[tuple[str
     return list(out.values())
 
 
+def _for_echo(spec: dict, echo_idx: int | None) -> dict:
+    """Restrict the queries of a run-level spec to one echo, or return it as it is.
+
+    fMRIPrep names the outputs of an echo it processed on its own (``--echo-idx``) with
+    the ``echo`` entity, and those of a whole run without it. Every query looks for the
+    echo's files first, then for the run's, except the queries of BOLD series
+    (``bold``): the run's series combine the echoes.
+
+    Examples
+    --------
+    >>> spec = _for_echo({'space': _pipeline_spec()['space']}, 2)
+    >>> [entities['echo'] for entities in spec['space'].queries['bold'].entities]
+    [2]
+    >>> [entities['echo'] for entities in spec['space'].queries['mask'].entities]
+    [2, None]
+
+    """
+    if echo_idx is None:
+        return spec
+
+    restricted = {}
+    for name, group in spec.items():
+        queries = {}
+        for key, query in group.queries.items():
+            echoes = (echo_idx,) if key == 'bold' else (echo_idx, None)
+            entities = [{**alt, 'echo': echo} for echo in echoes for alt in query.entities]
+            queries[key] = msgspec.structs.replace(query, entities=entities)
+
+        restricted[name] = msgspec.structs.replace(group, queries=queries)
+
+    return restricted
+
+
 def _collect_one(
     fmriprep_dir: Path,
     entities: dict,
@@ -602,6 +649,7 @@ def _collect_one(
     anat_extra: bool = False,
     with_surfaces: bool = False,
     multi_echo: bool = False,
+    echo_idx: int | None = None,
 ) -> dict:
     """Collect every item of :class:`RunInputs` from one dataset, omitting missing ones."""
     from bids.layout import Query
@@ -617,7 +665,7 @@ def _collect_one(
     # Run-level derivatives from nipost's func spec
     func = collect_derivatives(
         fmriprep_dir,
-        spec=_nipost_spec('func'),
+        spec=_for_echo(_nipost_spec('func'), echo_idx),
         entities=entities,
         params={'fmapid': list(fmaps)},
     )
@@ -657,8 +705,11 @@ def _collect_one(
 
     # Run-level derivatives beyond nipost's func spec
     pipeline = _pipeline_spec()
-    extra = collect_derivatives(fmriprep_dir, spec={'func': pipeline['func']}, entities=entities)
-    extra = extra['func']
+    extra = collect_derivatives(
+        fmriprep_dir,
+        spec=_for_echo({'func': pipeline['func']}, echo_idx),
+        entities=entities,
+    )['func']
     if 'confounds' in extra:
         out['confounds'] = extra['confounds']
 
@@ -671,29 +722,31 @@ def _collect_one(
     if 'preproc_sidecars' in extra:
         out['preproc_sidecars'] = tuple(extra['preproc_sidecars'])
 
-    for key in ('echo_weights', 't2star'):
-        if key in extra:
-            out[key] = extra[key]
+    # What the echoes are combined with, unless one is processed on its own
+    if echo_idx is None:
+        for key in ('echo_weights', 't2star'):
+            if key in extra:
+                out[key] = extra[key]
 
-    echoes = collect_derivatives(
-        fmriprep_dir,
-        spec={'echoes': pipeline['echoes']},
-        entities=entities,
-        params={'echo': Query.ANY},
-    )['echoes'].get('bold', [])
-    if echoes:
-        out['echoes'] = tuple(sorted(echoes, key=echo_number))
+        echoes = collect_derivatives(
+            fmriprep_dir,
+            spec={'echoes': pipeline['echoes']},
+            entities=entities,
+            params={'echo': Query.ANY},
+        )['echoes'].get('bold', [])
+        if echoes:
+            out['echoes'] = tuple(sorted(echoes, key=echo_number))
 
-    # A multi-echo run whose spaces are generated may be combined in the BOLD
-    # reference, where fMRIPrep's combined series is the average already
-    if multi_echo or echoes or 't2star' in extra:
-        references = _unique_references([*references, ('func', {})])
+        # A multi-echo run whose spaces are generated may be combined in the BOLD
+        # reference, where fMRIPrep's combined series is the average already
+        if multi_echo or echoes or 't2star' in extra:
+            references = _unique_references([*references, ('func', {})])
 
     # Preprocessed BOLD per output reference
     preproc = {}
     for space, spec in references:
         if _is_surface(space, spec):
-            bold = _collect_surface_bold(fmriprep_dir, entities, space, spec)
+            bold = _collect_surface_bold(fmriprep_dir, entities, space, spec, echo_idx)
             if bold:
                 preproc[reference_key(space, spec)] = {'bold': bold}
 
@@ -701,7 +754,7 @@ def _collect_one(
 
         found = collect_derivatives(
             fmriprep_dir,
-            spec={'space': pipeline['space']},
+            spec=_for_echo({'space': pipeline['space']}, echo_idx),
             entities=entities,
             params=_space_params(space, spec),
         )['space']
@@ -714,7 +767,7 @@ def _collect_one(
     if cifti_density:
         found = collect_derivatives(
             fmriprep_dir,
-            spec={'cifti': pipeline['cifti']},
+            spec=_for_echo({'cifti': pipeline['cifti']}, echo_idx),
             entities=entities,
         )['cifti']
         cifti = _select_density(found.get('bold', []), cifti_density)
@@ -747,6 +800,7 @@ def _collect_surface_bold(
     entities: dict,
     space: str,
     spec: dict,
+    echo_idx: int | None = None,
 ) -> dict | None:
     """Collect fMRIPrep's preprocessed BOLD on one surface space, as an L/R pair.
 
@@ -758,7 +812,7 @@ def _collect_surface_bold(
     for label, density in _surface_spellings(space, spec):
         files = collect_derivatives(
             fmriprep_dir,
-            spec={'surface_space': _pipeline_spec()['surface_space']},
+            spec=_for_echo({'surface_space': _pipeline_spec()['surface_space']}, echo_idx),
             entities=entities,
             params={'space': label, 'cohort': None if cohort is None else int(cohort)},
         )['surface_space'].get('bold', [])
