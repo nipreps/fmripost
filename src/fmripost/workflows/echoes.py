@@ -107,6 +107,11 @@ def init_echo_combine_wf(
     weight_volumes
         The volume of the weights that belongs to each echo (see
         :func:`~fmripost.interfaces.echoes.check_echo_weights`).
+    plan, target
+        The output space, and its grid. In the BOLD reference, the weights are used as
+        they are: resampling them to their own grid would leave rounding errors in the
+        voxels without weights, which :class:`~fmripost.interfaces.echoes.CombineEchoes`
+        would scale up to weights that sum to 1.
     mem_gb
         Memory estimate of combining the echoes.
 
@@ -137,19 +142,6 @@ def init_echo_combine_wf(
     )
     outputnode = pe.Node(niu.IdentityInterface(fields=['bold', 'bold_mask']), name='outputnode')
 
-    transforms, inverse = _static_chain(run_inputs, plan)
-    # Linear, so that the weights of a voxel stay between those of its neighbors
-    resample_weights = pe.Node(
-        NiPostResampleImage(in_file=weights_file, order=1, output_dtype='float32'),
-        name='resample_weights',
-        mem_gb=0.5,
-    )
-    if transforms:
-        resample_weights.inputs.transforms = transforms
-        resample_weights.inputs.inverse = inverse
-
-    _connect_target(workflow, target, run_inputs, [resample_weights])
-
     combine = pe.Node(
         CombineEchoes(weight_volumes=list(weight_volumes)),
         name='combine',
@@ -157,18 +149,33 @@ def init_echo_combine_wf(
     )
     workflow.connect([
         (inputnode, combine, [('echo_bold', 'in_files')]),
-        (resample_weights, combine, [('out_file', 'weights')]),
         (combine, outputnode, [('out_file', 'bold')]),
         (inputnode, outputnode, [('bold_mask', 'bold_mask')]),
     ])  # fmt:skip
 
     if plan.kind == 'func':
+        combine.inputs.weights = weights_file
         workflow.__desc__ = (
             f'Each of the {n_echoes} echoes was resampled to its BOLD reference in this '
             "way, and they were combined there with *fMRIPrep*'s echo-combination "
             'weights.\n'
         )
     else:
+        transforms, inverse = _static_chain(run_inputs, plan)
+        # Linear, so that the weights of a voxel stay between those of its neighbors
+        resample_weights = pe.Node(
+            NiPostResampleImage(
+                in_file=weights_file,
+                transforms=transforms,
+                inverse=inverse,
+                order=1,
+                output_dtype='float32',
+            ),
+            name='resample_weights',
+            mem_gb=0.5,
+        )
+        _connect_target(workflow, target, run_inputs, [resample_weights])
+        workflow.connect([(resample_weights, combine, [('out_file', 'weights')])])
         workflow.__desc__ = (
             f'Each of the {n_echoes} echoes was resampled to {plan.key} in this way, '
             "and they were combined there with *fMRIPrep*'s echo-combination weights, "

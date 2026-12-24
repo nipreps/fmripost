@@ -620,6 +620,34 @@ def test_collect_run_multi_echo(tmp_path):
     assert inputs.coreg_chain is not None
 
 
+@pytest.mark.parametrize(
+    'weights',
+    [
+        {'space': 'run', 'desc': 'optcomWeights', 'suffix': 'boldmap'},
+        {'space': 'boldref', 'desc': 'optcom', 'suffix': 'weights'},
+        {'desc': 'optcom', 'suffix': 'weights'},
+    ],
+)
+def test_collect_run_echo_weights(tmp_path, weights):
+    """The weights in the BOLD reference are collected, by their current or earlier name."""
+    name = '_'.join(f'{key}-{value}' for key, value in weights.items() if key != 'suffix')
+    func = [
+        *FUNC_MINIMAL,
+        {**RUN, **weights},
+        # The same weights, resampled to an output space, are not in the BOLD reference
+        {**RUN, 'space': 'T1w', 'desc': 'optcomWeights', 'suffix': 'boldmap'},
+    ]
+    root = _make(tmp_path, 'me', {'01': {'anat': ANAT, 'func': func}})
+
+    inputs = collect_run(
+        'sub-01/func/sub-01_task-rest_run-1_echo-1_bold.nii.gz',
+        fmriprep_dirs=[root],
+    )
+    assert _names(inputs.echo_weights) == (
+        f'sub-01_task-rest_run-1_{name}_{weights["suffix"]}.nii.gz'
+    )
+
+
 def test_collect_run_fmriprep25_fieldmap_transform(tmp_path):
     """fMRIPrep 25's ``from-boldref``, ``desc-fmap`` transform name is collected."""
     func = FUNC_MINIMAL + [{**FUNC_FMAP[0], 'desc': 'fmap'}]
