@@ -293,11 +293,68 @@ def test_echo_combine_wf_native_and_func(echo_files, tmp_path):
         target=TargetGrid(fixed_image=run_inputs.boldrefs['run'], keep_native=True),
         mem_gb=1.0,
     )
-    assert 'gen_ref' in workflow.list_node_names()
+    # The weights are in the BOLD reference already, so they are not resampled
+    assert 'resample_weights' not in workflow.list_node_names()
+    assert workflow.get_node('combine').inputs.weights == echo_files['weights']
     assert 'its BOLD reference' in workflow.__desc__
-    from nipype.interfaces.base import isdefined
 
-    assert not isdefined(workflow.get_node('resample_weights').inputs.transforms)
+    native = init_echo_combine_wf(
+        n_echoes=3,
+        weights_file=echo_files['weights'],
+        weight_volumes=[0, 1, 2],
+        run_inputs=run_inputs,
+        plan=_mni6(tmp_path, 'echoes'),
+        target=TargetGrid(fixed_image=run_inputs.boldrefs['run'], keep_native=True),
+        mem_gb=1.0,
+    )
+    assert 'gen_ref' in native.list_node_names()
+
+
+def test_echo_combine_wf_func_zero_weights(echo_files, tmp_path):
+    """In the BOLD reference, voxels without weights are 0, as in fMRIPrep's series.
+
+    The grid is one on which resampling the weights to themselves is not exact.
+    """
+    affine = nb.affines.from_matvec(
+        nb.eulerangles.euler2mat(0.1, 0.2, 0.3) @ np.diag([2.7, 2.7, 2.97]),
+        [-107.3, -91.7, -63.1],
+    )
+    shape = (12, 12, 12)
+    rng = np.random.default_rng(3)
+    data = rng.uniform(100, 1000, (3, *shape, NVOLS)).astype('float32')
+    weights = _weights(shape).astype('float32')
+    weights[rng.uniform(size=shape) < 0.3] = 0
+
+    echoes = []
+    for index, echo in enumerate(data, start=1):
+        echoes.append(str(tmp_path / f'oblique_echo-{index}_bold.nii.gz'))
+        nb.Nifti1Image(echo, affine).to_filename(echoes[-1])
+
+    weights_file = str(tmp_path / 'oblique_weights.nii.gz')
+    nb.Nifti1Image(weights, affine).to_filename(weights_file)
+    boldref = str(tmp_path / 'oblique_boldref.nii.gz')
+    nb.Nifti1Image(data[0, ..., 0], affine).to_filename(boldref)
+
+    run_inputs = _run_inputs(echo_files, tmp_path, boldrefs={'run': boldref})
+    workflow = init_echo_combine_wf(
+        n_echoes=3,
+        weights_file=weights_file,
+        weight_volumes=[0, 1, 2],
+        run_inputs=run_inputs,
+        plan=SpacePlan('func', {}, 'generate', 'func', source='echoes'),
+        target=TargetGrid(fixed_image=boldref),
+        mem_gb=0.1,
+    )
+    workflow.base_dir = str(tmp_path / 'work')
+    workflow.inputs.inputnode.echo_bold = echoes
+    workflow.inputs.inputnode.bold_mask = boldref
+    result = workflow.run()
+
+    [combine] = [node for node in result.nodes if node.name == 'combine']
+    combined = nb.load(combine.result.outputs.out_file).get_fdata()
+    assert (combined[weights.sum(axis=3) == 0] == 0).all()
+    expected = np.einsum('exyzt,xyze->xyzt', data, weights)
+    np.testing.assert_allclose(combined, expected, rtol=1e-5)
 
 
 def test_boldref_workflows(echo_files, tmp_path):
@@ -441,10 +498,9 @@ def test_space_buffers_from_echoes_other_spaces(echo_files, tmp_path, monkeypatc
         str(tmp_path / 'anat2mni6.h5'),
     ]
     # The weights are applied in the BOLD reference, as they are
-    from nipype.interfaces.base import isdefined
-
-    weights = workflow.get_node('echo_combine_func_wf').get_node('resample_weights')
-    assert not isdefined(weights.inputs.transforms)
+    assert 'echo_combine_func_wf.resample_weights' not in names
+    combine = workflow.get_node('echo_combine_func_wf').get_node('combine')
+    assert combine.inputs.weights == echo_files['weights']
     assert workflow.__desc__.count('resampled to its BOLD reference in a single step') == 1
     assert workflow.__desc__.count('as *fMRIPrep* resamples multi-echo series') == 2
     assert set(buffers) == {'MNI152NLin6Asym:res-2', 'T1w'}

@@ -55,9 +55,16 @@ func:
           suffix: mask
           extension: [.nii.gz, .nii]
     # Multi-echo runs: the echo-combination weights tedana computed, which fMRIPrep
-    # writes in the BOLD reference (one volume per echo; the name is provisional)
+    # writes in the BOLD reference (one volume per echo). No fMRIPrep release
+    # writes them yet, so the names are provisional; the second is an earlier one.
     echo_weights:
       entities:
+        - datatype: func
+          echo: null
+          space: run
+          desc: optcomWeights
+          suffix: boldmap
+          extension: [.nii.gz, .nii]
         - datatype: func
           echo: null
           space: [boldref, null]
