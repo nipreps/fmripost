@@ -156,6 +156,49 @@ def test_resample_matches_fmriprep(inputs, tmp_path, monkeypatch, fieldmap, jaco
     assert np.count_nonzero(ours.get_fdata()) > 0.5 * ours.get_fdata().size
 
 
+@pytest.mark.parametrize('jacobian', [False, True])
+def test_resample_dynamic_fieldmap_matches_fmriprep(inputs, tmp_path, monkeypatch, jacobian):
+    """A dynamic fieldmap (MEDIC) is applied as fMRIPrep does, one field per volume."""
+    from fmriprep.interfaces.resampling import DistortionParameters, ResampleSeries
+
+    monkeypatch.chdir(tmp_path)
+    # In RAS orientation, unlike the LAS series, and different in every volume
+    bold = nb.load(inputs['bold'])
+    rng = np.random.default_rng(5678)
+    field = nb.Nifti1Image((20 * rng.standard_normal(bold.shape)).astype('f4'), bold.affine)
+    dynamic_fmap = str(tmp_path / 'medic.nii.gz')
+    nb.as_closest_canonical(field).to_filename(dynamic_fmap)
+
+    common = {
+        'bold_file': inputs['bold'],
+        'metadata': METADATA,
+        'target_ref': inputs['target'],
+        'hmc_xfm': inputs['hmc'],
+        'coreg_xfms': [inputs['coreg']],
+        'anat2std_xfm': inputs['anat2std'],
+    }
+    ours = NiPostResample(**common, dynamic_fmap=dynamic_fmap, jacobian=jacobian).run()
+    ours = nb.load(ours.outputs.out_file).get_fdata()
+    plain = nb.load(NiPostResample(**common).run().outputs.out_file).get_fdata()
+
+    params = DistortionParameters(metadata=METADATA, in_file=inputs['bold']).run().outputs
+    theirs = ResampleSeries(
+        in_file=inputs['bold'],
+        ref_file=inputs['target'],
+        transforms=[inputs['hmc'], inputs['coreg'], inputs['anat2std']],
+        ro_time=params.readout_time,
+        pe_dir=params.pe_direction,
+        fieldmap=dynamic_fmap,
+        fieldmap_space='source',
+    )
+    if jacobian:
+        theirs.inputs.fieldmap_gradient = 'estimate'
+
+    theirs = nb.load(theirs.run().outputs.out_file).get_fdata()
+    assert np.array_equal(ours, theirs)
+    assert not np.allclose(ours, plain)
+
+
 def test_resample_inverted_chain(inputs, tmp_path, monkeypatch):
     """An inverted anat2target transform equals its forward file, fieldmap included."""
     monkeypatch.chdir(tmp_path)

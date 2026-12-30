@@ -59,6 +59,14 @@ class _NiPostResampleInputSpec(BaseInterfaceInputSpec):
         File(exists=True),
         desc='B-spline coefficients of the fieldmap; enables distortion correction',
     )
+    dynamic_fmap = File(
+        exists=True,
+        xor=['fmap_coeffs'],
+        desc=(
+            'Dynamic fieldmap (MEDIC), in Hz: one field per volume of bold_file, on its '
+            'grid; enables distortion correction'
+        ),
+    )
     jacobian = traits.Bool(
         False,
         usedefault=True,
@@ -87,6 +95,10 @@ class NiPostResample(SimpleInterface):
     where only ``anat2target_xfms`` may be inverted (``anat2target_inverse``). Leave out
     the transforms after the coregistration to resample to the anatomical reference,
     and ``coreg_xfms`` too to resample to the run's BOLD reference.
+
+    Distortions are corrected with a static fieldmap (``fmap_coeffs`` and
+    ``run2fmap_xfm``) or a dynamic one (``dynamic_fmap``), which needs no transform:
+    each of its volumes is in the space of the same volume of the series.
 
     As in fMRIPrep's ``ResampleSeries``, the series is reoriented to positive direction
     cosines and the readout is read from the metadata only when a fieldmap applies.
@@ -127,6 +139,7 @@ class NiPostResample(SimpleInterface):
         transforms = load_transforms(bold2target, bold2target_inverse or [False])
 
         fieldmap = gradient = pe_info = None
+        fieldmap_space = 'target'
         if _defined(self.inputs.fmap_coeffs):
             if not isdefined(self.inputs.run2fmap_xfm):
                 raise ValueError('Distortion correction requires run2fmap_xfm')
@@ -145,7 +158,16 @@ class NiPostResample(SimpleInterface):
                     fmap2target,
                     load_transforms([self.inputs.run2fmap_xfm], [True]),
                 )
+        elif isdefined(self.inputs.dynamic_fmap):
+            fieldmap = nb.load(self.inputs.dynamic_fmap)
+            fieldmap_space = 'source'
+            if fieldmap.ndim == 3:
+                fieldmap = fieldmap.slicer[..., None]
 
+            if self.inputs.jacobian:
+                gradient = 'estimate'
+
+        if fieldmap is not None:
             # As fMRIPrep's DistortionParameters and ResampleSeries: without a readout
             # time or phase-encoding direction, pe_info stays None, and nipost refuses
             # to apply the fieldmap
@@ -177,6 +199,7 @@ class NiPostResample(SimpleInterface):
             fieldmap=fieldmap,
             pe_info=pe_info,
             fieldmap_gradient=gradient,
+            fieldmap_space=fieldmap_space,
             nthreads=self.inputs.nthreads,
             order=self.inputs.order,
         )
@@ -276,12 +299,14 @@ def estimate_resample_mem_gb(
     *,
     fieldmap: bool = False,
     jacobian: bool = False,
+    dynamic_fmap: bool = False,
 ) -> float:
     """Estimate the peak memory, in GB, of :class:`NiPostResample`.
 
     nipost holds the whole source series as float32 and allocates the full output
     series, plus the target coordinates (twice, as float32 and after mapping), the
-    fieldmap and its gradient in the target grid.
+    fieldmap and its gradient in the target grid. A dynamic fieldmap is as large as the
+    source series instead.
 
     Examples
     --------
@@ -289,6 +314,11 @@ def estimate_resample_mem_gb(
     0.79
     >>> round(estimate_resample_mem_gb((64, 64, 32, 200), (91, 109, 91), jacobian=True), 2)
     0.81
+    >>> round(
+    ...     estimate_resample_mem_gb((64, 64, 32, 200), (91, 109, 91), dynamic_fmap=True),
+    ...     2,
+    ... )
+    0.89
 
     """
     import numpy as np
@@ -298,7 +328,9 @@ def estimate_resample_mem_gb(
     target_voxels = int(np.prod(target_shape[:3]))
     # float32 series in and out, plus coordinates (3 floats x 2 copies)
     nbytes = 4 * nvols * (source_voxels + target_voxels) + 4 * 6 * target_voxels
-    if fieldmap:
+    if dynamic_fmap:
+        nbytes += 4 * nvols * source_voxels
+    elif fieldmap:
         nbytes += 4 * target_voxels
 
     if jacobian:

@@ -228,6 +228,21 @@ def test_resample_wf_with_fieldmap(files):
     assert 'fieldmap auto00000, with Jacobian modulation' in workflow.__desc__
 
 
+def test_resample_wf_with_dynamic_fieldmap(files):
+    run_inputs = _run_inputs(
+        files,
+        fmap_id='medic',
+        dynamic_fmap=True,
+        fieldmap={'fieldmap': files['coeff']},
+    )
+    workflow = _build(files, run_inputs=run_inputs)
+    resample = workflow.get_node('resample')
+    assert resample.inputs.dynamic_fmap == files['coeff']
+    assert not isdefined(resample.inputs.run2fmap_xfm)
+    assert not resample.inputs.fmap_coeffs
+    assert 'corrected with dynamic fieldmap medic' in workflow.__desc__
+
+
 def test_resample_wf_rejects_collected_space(files):
     with pytest.raises(ValueError, match='planned to be collected'):
         _build(files, plan=_plan(files, action='collect'))
