@@ -433,6 +433,20 @@ def test_plan_requires_fieldmap_coefficients():
     assert plan_run(run_inputs, [MNI6], has_raw_bold=True).processing.action == 'generate'
 
 
+def test_plan_requires_dynamic_fieldmap():
+    """A dynamic fieldmap needs no coefficients or transform, but must be found."""
+    run_inputs = _run_inputs(fmap_id='medic', dynamic_fmap=True)
+    with pytest.raises(ValueError, match='missing dynamic fieldmap medic'):
+        plan_run(run_inputs, [MNI6], has_raw_bold=True)
+
+    run_inputs = _run_inputs(
+        fmap_id='medic',
+        dynamic_fmap=True,
+        fieldmap={'fieldmap': 'fmap.nii.gz'},
+    )
+    assert plan_run(run_inputs, [MNI6], has_raw_bold=True).processing.action == 'generate'
+
+
 def test_plan_requires_fieldmap_transform():
     run_inputs = _run_inputs(
         fmap_id='auto00000',

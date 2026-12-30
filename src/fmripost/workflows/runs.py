@@ -744,6 +744,7 @@ def init_generate_wf(
         target_shape(target, run_inputs.boldrefs.get('run')),
         fieldmap=bool(run_inputs.fmap_id),
         jacobian=generation.jacobian,
+        dynamic_fmap=run_inputs.dynamic_fmap,
     )
     return init_bold_resample_wf(
         metadata=metadata,
@@ -906,13 +907,13 @@ def space_sources(space_plan, *, bold_file, run_inputs, run_plan=None):
     if space_plan.source == 'echoes':
         sources = [*run_inputs.raw_echoes, run_inputs.echo_weights]
 
-    sources += [run_inputs.bold_mask, run_inputs.hmc, *static]
-    if run_inputs.fmap_id:
-        from fmripost.workflows.resampling import _listify
-
-        sources += [run_inputs.run2fmap, *_listify(run_inputs.fieldmap['coeffs'])]
-
-    return sources
+    return [
+        *sources,
+        run_inputs.bold_mask,
+        run_inputs.hmc,
+        *static,
+        *run_inputs.fmap_files,
+    ]
 
 
 def _surface_sources(space_plan, bold_file, run_inputs, run_plan):

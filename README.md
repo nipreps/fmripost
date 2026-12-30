@@ -60,6 +60,8 @@ fMRIPrep is needed only by the tests, which compare resampling with fMRIPrep's.
   Jacobian modulation, is inferred from the fieldmap's `RawSources` with sdcflows' rules
   (`fmripost.utils.planning.fieldmap_method`), instead of searching the raw dataset for
   estimators with fMRIPrep's `map_fieldmap_estimation`.
+- fMRIPrep writes no run-to-fieldmap transform for a dynamic fieldmap (MEDIC). The one it
+  applied to a run is found from the `Sources` of the run's BOLD reference.
 
 See [nipreps/fmripost-template#58](https://github.com/nipreps/fmripost-template/issues/58).
 

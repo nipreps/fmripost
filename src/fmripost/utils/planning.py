@@ -1404,14 +1404,8 @@ def _missing_for_generation(
     if source != 'input':
         required.append(('boldref-space brain mask', run_inputs.bold_mask))
 
-    if run_inputs.fmap_id and source not in ('boldref', 'input'):
-        required += [
-            (
-                f'coefficients of fieldmap {run_inputs.fmap_id}',
-                run_inputs.fieldmap.get('coeffs'),
-            ),
-            (f'boldref-to-fieldmap {run_inputs.fmap_id} transform', run_inputs.run2fmap),
-        ]
+    if source not in ('boldref', 'input'):
+        required += required_for_fieldmap(run_inputs)
 
     if kind == 'template':
         # The transforms from the anatomical reference are checked by find_anat_chain
@@ -1433,6 +1427,37 @@ def _missing_for_generation(
         required.append(('coregistration BOLD reference', run_inputs.boldrefs.get('run')))
 
     return [name for name, value in required if not value]
+
+
+def required_for_fieldmap(run_inputs: RunInputs) -> list[tuple[str, object]]:
+    """List what correcting a run's distortions needs, as ``(description, value)`` pairs.
+
+    A value is empty when it is missing. The list is empty for a run without a fieldmap.
+
+    Examples
+    --------
+    >>> from fmripost.utils.collect import RunInputs
+    >>> run = {'bold_file': 'bold.nii.gz', 'entities': {}}
+    >>> required_for_fieldmap(RunInputs(**run))
+    []
+    >>> required_for_fieldmap(RunInputs(**run, fmap_id='medic', dynamic_fmap=True))
+    [('dynamic fieldmap medic', None)]
+    >>> required_for_fieldmap(RunInputs(**run, fmap_id='auto00000', run2fmap='xfm.txt'))
+    [('coefficients of fieldmap auto00000', None),
+     ('boldref-to-fieldmap auto00000 transform', 'xfm.txt')]
+
+    """
+    fmap_id = run_inputs.fmap_id
+    if not fmap_id:
+        return []
+
+    if run_inputs.dynamic_fmap:
+        return [(f'dynamic fieldmap {fmap_id}', run_inputs.fieldmap.get('fieldmap'))]
+
+    return [
+        (f'coefficients of fieldmap {fmap_id}', run_inputs.fieldmap.get('coeffs')),
+        (f'boldref-to-fieldmap {fmap_id} transform', run_inputs.run2fmap),
+    ]
 
 
 def missing_for_motion(run_inputs: RunInputs) -> list[str]:

@@ -660,6 +660,65 @@ def test_collect_run_fmriprep25_fieldmap_transform(tmp_path):
     )
 
 
+def _medic_layout(cited):
+    """A run whose BOLD reference cites ``cited``, with a static and two MEDIC fieldmaps."""
+    fmaps = [
+        {**item, 'fmapid': fmapid}
+        for fmapid in ('medicrun1', 'medicrun2')
+        for item in FMAP
+        if item['desc'] != 'coeff'
+    ]
+    func = [
+        {**item, 'metadata': {'Sources': cited}} if item.get('desc') == 'coreg' else item
+        for item in FUNC_MINIMAL
+        if item['suffix'] == 'boldref'
+    ]
+    func += [item for item in FUNC_MINIMAL if item['suffix'] != 'boldref']
+    return {'fmap': FMAP + fmaps, 'func': func}
+
+
+def test_collect_run_dynamic_fieldmap(tmp_path):
+    """Without a transform, the fieldmap the run's BOLD reference cites is dynamic."""
+    name = 'sub-01_fmapid-medicrun1_desc-preproc_fieldmap.nii.gz'
+    cited = ['bids:raw:sub-01/func/sub-01_sbref.nii.gz', f'bids:anat:sub-01/fmap/{name}']
+    layout = _medic_layout(cited)
+    root = _make(tmp_path, 'medic', {'01': layout})
+
+    inputs = collect_run(_raw(), fmriprep_dirs=[root])
+    assert inputs.fmap_id == 'medicrun1'
+    assert inputs.dynamic_fmap
+    assert inputs.run2fmap is None
+    assert _names(inputs.fmap_files) == [name]
+
+    # The fieldmap may be in another dataset than the reference
+    func_only = _make(tmp_path, 'func', {'01': {'func': layout['func']}})
+    fmap_only = _make(tmp_path, 'fmap', {'01': {'fmap': layout['fmap']}})
+    inputs = collect_run(_raw(), fmriprep_dirs=[func_only, fmap_only])
+    assert _names(inputs.fmap_files) == [name]
+
+    # One that is not found is still recorded, so that planning reports it
+    inputs = collect_run(_raw(), fmriprep_dirs=[func_only])
+    assert inputs.fmap_id == 'medicrun1'
+    assert inputs.dynamic_fmap
+    assert inputs.fieldmap == {}
+
+
+@pytest.mark.parametrize(
+    'cited',
+    [
+        ['bids:raw:sub-01/func/sub-01_sbref.nii.gz'],
+        ['bids:anat:sub-01/fmap/sub-01_fmapid-auto00000_desc-coeff_fieldmap.nii.gz'],
+    ],
+)
+def test_collect_run_no_dynamic_fieldmap(tmp_path, cited):
+    """Fieldmaps the run's BOLD reference does not cite were not applied to it."""
+    root = _make(tmp_path, 'medic', {'01': _medic_layout(cited)})
+    inputs = collect_run(_raw(), fmriprep_dirs=[root])
+    assert inputs.fmap_id is None
+    assert not inputs.dynamic_fmap
+    assert inputs.fmap_files == ()
+
+
 def test_collect_run_raw_echoes(tmp_path):
     """The raw echoes of a multi-echo run are listed in echo order; one echo is none."""
     root = _make(tmp_path, 'fmriprep', {'01': {'anat': ANAT, 'func': FUNC_MINIMAL}})

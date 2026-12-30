@@ -56,6 +56,11 @@ _DENSITY = re.compile(r'_den-([a-zA-Z0-9]+)_')
 #: Labels fMRIPrep gives its anatomical reference in transform names
 ANAT_LABELS = ('anat', 'T1w', 'T2w')
 
+#: The fieldmap a BOLD reference cites as a source when it is dynamic (MEDIC)
+_DYNAMIC_FIELDMAP = re.compile(
+    r'_fmapid-(?P<fmapid>[a-zA-Z0-9]+)_desc-preproc_fieldmap\.nii(?:\.gz)?$'
+)
+
 #: fMRIPrep ``workflow`` settings collected into ``RunInputs.fmriprep_settings``
 FMRIPREP_SETTINGS = ('run_msmsulc', 'project_goodvoxels')
 
@@ -92,8 +97,12 @@ class RunInputs:
     boldrefs: dict = dataclasses.field(default_factory=dict)
     #: The fieldmap that applies to the run, if any
     fmap_id: str | None = None
-    #: Transform from the run boldref to the fieldmap
+    #: Transform from the run boldref to the fieldmap (none for a dynamic fieldmap)
     run2fmap: str | None = None
+    #: Whether the fieldmap is dynamic (MEDIC): estimated from the run's own echoes,
+    #: with one field per volume, on the grid of the raw series. fMRIPrep writes no
+    #: coefficients and no transform for it.
+    dynamic_fmap: bool = False
     #: The fieldmap's derivatives (``fieldmap``, ``coeffs``, ``magnitude``)
     fieldmap: dict = dataclasses.field(default_factory=dict)
     #: fMRIPrep confounds
@@ -161,6 +170,41 @@ class RunInputs:
 
         """
         return len(self.raw_echoes) > 1 or len(self.echoes) > 1 or bool(self.t2star)
+
+    @property
+    def fmap_files(self) -> tuple[str, ...]:
+        """The files that correct the run's distortions, to list as its sources.
+
+        Examples
+        --------
+        >>> RunInputs(bold_file='bold.nii.gz', entities={}).fmap_files
+        ()
+        >>> RunInputs(
+        ...     bold_file='bold.nii.gz',
+        ...     entities={},
+        ...     fmap_id='auto00000',
+        ...     run2fmap='run2fmap.txt',
+        ...     fieldmap={'fieldmap': 'fmap.nii.gz', 'coeffs': ['coeff.nii.gz']},
+        ... ).fmap_files
+        ('run2fmap.txt', 'coeff.nii.gz')
+        >>> RunInputs(
+        ...     bold_file='bold.nii.gz',
+        ...     entities={},
+        ...     fmap_id='medic',
+        ...     dynamic_fmap=True,
+        ...     fieldmap={'fieldmap': 'fmap.nii.gz'},
+        ... ).fmap_files
+        ('fmap.nii.gz',)
+
+        """
+        if not self.fmap_id:
+            return ()
+
+        if self.dynamic_fmap:
+            return (self.fieldmap['fieldmap'],)
+
+        coeffs = self.fieldmap['coeffs']
+        return (self.run2fmap, *([coeffs] if isinstance(coeffs, str) else coeffs))
 
     @property
     def coreg_source(self) -> str | None:
@@ -576,6 +620,15 @@ def collect_run(
         )
         merged = _merge(merged, found, fmriprep_dir)
 
+    if 'fmap_id' not in merged:
+        merged.update(
+            _collect_dynamic_fieldmap(
+                merged.get('boldrefs', {}).get('run'),
+                fmriprep_dirs,
+                entities,
+            )
+        )
+
     if with_surfaces or cifti_density:
         merged['fmriprep_settings'] = _fmriprep_settings(fmriprep_dirs, entities)
 
@@ -583,6 +636,53 @@ def collect_run(
         merged['raw_echoes'] = tuple(sorted(raw_echoes, key=echo_number))
 
     return RunInputs(bold_file=str(bold_file), entities=entities, **merged)
+
+
+def _collect_dynamic_fieldmap(
+    boldref: str | None,
+    fmriprep_dirs: Sequence[Path],
+    entities: dict,
+) -> dict:
+    """Collect the dynamic fieldmap (MEDIC) fMRIPrep corrected a run with, if any.
+
+    fMRIPrep writes no run-to-fieldmap transform for a dynamic fieldmap, but cites the
+    fieldmap itself among the ``Sources`` of the run's BOLD reference. The fieldmap may
+    be in another dataset than the reference. When it is in none, ``fieldmap`` is left
+    out, so that planning reports it as missing instead of skipping the correction.
+    """
+    if boldref is None:
+        return {}
+
+    sidecar = Path(boldref.removesuffix('.gz').removesuffix('.nii') + '.json')
+    sources = json.loads(sidecar.read_text()).get('Sources', []) if sidecar.exists() else []
+    if isinstance(sources, str):
+        sources = [sources]
+
+    cited = {
+        match['fmapid']: source.rpartition('/')[-1]
+        for source in sources
+        if (match := _DYNAMIC_FIELDMAP.search(source))
+    }
+    if not cited:
+        return {}
+
+    if len(cited) > 1:
+        raise ValueError(f'{boldref} cites more than one fieldmap: {sorted(cited)}')
+
+    [(fmap_id, name)] = cited.items()
+    out = {'fmap_id': fmap_id, 'dynamic_fmap': True}
+    session = entities.get('session')
+    fmap_entities = {
+        'subject': entities['subject'],
+        'session': [session, None] if session else None,
+    }
+    for fmriprep_dir in fmriprep_dirs:
+        fmaps = collect_fieldmaps(Path(fmriprep_dir), entities=fmap_entities)['fieldmaps']
+        found = fmaps.get(fmap_id, {})
+        if Path(found.get('fieldmap', '')).name == name:
+            out = _merge(out, {'fieldmap': found}, fmriprep_dir)
+
+    return out
 
 
 def _fmriprep_settings(fmriprep_dirs: Sequence[Path], entities: dict) -> dict:

@@ -265,10 +265,15 @@ def init_bold_resample_wf(
         'had not applied a fieldmap to this run.'
     )
     if run_inputs.fmap_id:
-        resample.inputs.run2fmap_xfm = run_inputs.run2fmap
-        resample.inputs.fmap_coeffs = list(_listify(run_inputs.fieldmap['coeffs']))
+        if run_inputs.dynamic_fmap:
+            resample.inputs.dynamic_fmap = run_inputs.fieldmap['fieldmap']
+        else:
+            resample.inputs.run2fmap_xfm = run_inputs.run2fmap
+            resample.inputs.fmap_coeffs = list(_listify(run_inputs.fieldmap['coeffs']))
+
         sdc = (
-            f' Susceptibility distortions were corrected with fieldmap {run_inputs.fmap_id}'
+            ' Susceptibility distortions were corrected with '
+            f'{"dynamic " if run_inputs.dynamic_fmap else ""}fieldmap {run_inputs.fmap_id}'
             f'{", with Jacobian modulation" if jacobian else ""}, as by *fMRIPrep*.'
         )
 
