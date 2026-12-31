@@ -20,6 +20,8 @@ Workflows
 
 .. automodule:: fmripost.workflows.runs
 
+.. automodule:: fmripost.workflows.denoising
+
 .. automodule:: fmripost.workflows.resampling
 
 .. automodule:: fmripost.workflows.echoes
@@ -33,6 +35,10 @@ Interfaces
 **********
 
 .. automodule:: fmripost.interfaces.nipost
+
+.. automodule:: fmripost.interfaces.denoising
+
+.. automodule:: fmripost.interfaces.complex
 
 .. automodule:: fmripost.interfaces.echoes
 
@@ -55,6 +61,8 @@ Utilities
 
 .. automodule:: fmripost.utils.misc
    :members:
+
+.. automodule:: fmripost.utils.denoising
 
 .. automodule:: fmripost.utils.transforms
 

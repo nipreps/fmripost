@@ -38,6 +38,7 @@ dependencies = [
   "pyyaml >= 6.0.2",
   "scipy >= 1.15",
   "smriprep >= 0.21.0",
+  "threadpoolctl >= 3.5",
 ]
 
 [project.urls]
