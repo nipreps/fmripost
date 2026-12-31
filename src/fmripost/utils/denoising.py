@@ -44,7 +44,7 @@ import numpy as np
 #: Fewest volumes with which a noise level is estimated
 MIN_VOLUMES = 10
 #: Patches decomposed together by one thread
-BATCH_SIZE = 16
+BATCH_SIZE = 8
 
 
 def estimate_tensor_mem_gb(
