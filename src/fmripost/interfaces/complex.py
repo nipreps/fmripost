@@ -3,6 +3,7 @@
 .. autoclass:: PolarToCartesian
 .. autoclass:: CartesianToPolar
 .. autofunction:: check_radians
+.. autofunction:: check_grids
 
 """
 
@@ -50,6 +51,21 @@ def check_radians(phase, name: str = 'The phase'):
         raise ValueError(f'{name} is not in radians: its values go from {low:g} to {high:g}.')
 
 
+def check_grids(in_files):
+    """Raise an error if images do not have the same shape and affine (within 0.01 mm)."""
+    import nibabel as nb
+    import numpy as np
+
+    first = nb.load(in_files[0])
+    for in_file in in_files[1:]:
+        img = nb.load(in_file)
+        if img.shape != first.shape:
+            raise ValueError(f'{in_file} has shape {img.shape}, not {first.shape}.')
+
+        if not np.allclose(img.affine, first.affine, rtol=0, atol=0.01):
+            raise ValueError(f'{in_file} has another affine than {in_files[0]}.')
+
+
 class _PolarToCartesianInputSpec(BaseInterfaceInputSpec):
     magnitude = File(exists=True, mandatory=True, desc='Magnitude image')
     phase = File(exists=True, mandatory=True, desc='Phase image, in radians')
@@ -70,6 +86,7 @@ class PolarToCartesian(SimpleInterface):
         import nibabel as nb
         import numpy as np
 
+        check_grids([self.inputs.magnitude, self.inputs.phase])
         img = nb.load(self.inputs.magnitude)
         magnitude = img.get_fdata(dtype='float32')
         phase = nb.load(self.inputs.phase).get_fdata(dtype='float32')
@@ -101,6 +118,7 @@ class CartesianToPolar(SimpleInterface):
         import nibabel as nb
         import numpy as np
 
+        check_grids([self.inputs.real, self.inputs.imaginary])
         img = nb.load(self.inputs.real)
         real = img.get_fdata(dtype='float32')
         imaginary = nb.load(self.inputs.imaginary).get_fdata(dtype='float32')

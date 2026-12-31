@@ -359,8 +359,9 @@ class RicianStabilizer:
 
     Works on data divided by their noise level. :meth:`forward` gives data whose noise
     has a standard deviation close to 1 whatever the signal. :meth:`inverse` returns the
-    signal whose transformed data have the given mean, so it is unbiased, and removes
-    the noise floor.
+    signal whose transformed data have the given mean, which removes the noise floor. It is
+    meant for denoised data, as estimates of that mean: noise left in them causes a small
+    bias where the signal is close to 0, as signals cannot be negative.
     """
 
     #: Signal above which the transform is the data plus a constant
@@ -465,7 +466,9 @@ def _denoise_slabs(data, extent: int, stride: int, pool):
     is_complex = np.iscomplexobj(data)
 
     # Voxels with data that change over time, in every echo
-    valid = np.stack([(np.ptp(np.abs(data[z]), axis=-1) > 0).all(0) for z in range(n_slices)])
+    valid = np.stack(
+        [(data[z] != data[z][..., :1]).any(axis=-1).all(axis=0) for z in range(n_slices)]
+    )
     noise = np.zeros((n_slices, n_echoes, n_y, n_x), dtype='float32')
     rank = np.zeros((n_slices, n_y, n_x), dtype='float32')
     noise_map, factors = noise_levels(

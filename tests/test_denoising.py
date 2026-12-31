@@ -1,5 +1,6 @@
 """Tests for thermal denoising (algorithm, interfaces and workflow)."""
 
+import itertools
 import shutil
 import subprocess
 
@@ -179,6 +180,57 @@ def test_denoise_tensor_edge_cases():
         denoising.denoise_tensor(np.ones((3, 1, 8, 8, 12), dtype='float32'), stride=6)
 
 
+def test_denoise_tensor_phase_only():
+    """Voxels whose phase alone changes over time are denoised too."""
+    rng = np.random.default_rng(0)
+    phase = rng.normal(0, 0.05, (4, 2, 6, 6, 30))
+    data = (100 * np.exp(1j * phase)).astype('complex64')
+    data.real[1, 0, 2, 2] = 100
+    data.imag[1, 0, 2, 2] = np.where(np.arange(30) % 2, 3, -3)
+    before = np.angle(data).std()
+    noise, _ = denoising.denoise_tensor(data)
+    assert (noise > 0).all()
+    assert np.angle(data).std() < 0.5 * before
+
+
+@pytest.mark.parametrize(
+    ('n_slices', 'extent', 'stride'),
+    [(1, 3, 2), (4, 5, 2), (7, 3, 1), (9, 3, 3), (8, 5, 3)],
+)
+def test_denoise_tensor_slabs(n_slices, extent, stride):
+    """Working slab by slab, in place, gives the mean of all patches of the input."""
+    rng = np.random.default_rng(0)
+    shape = (n_slices, 2, 6, 5, 16)
+    signal = rng.normal(500, 100, (*shape[:-1], 1)) + 20 * np.sin(np.arange(16) / 2)
+    data = signal + rng.normal(0, 10, shape) + 1j * rng.normal(0, 10, shape)
+    data = data.astype('complex64')
+    _, factors = denoising.noise_levels(data, np.ones((n_slices, 6, 5), bool), extent=extent)
+    rotation = np.exp(1j * np.angle(data.mean(axis=-1, keepdims=True, dtype='complex128')))
+    scale = rotation * factors[:, None, None, None]
+    sums = np.zeros(shape, dtype='complex128')
+    counts = np.zeros(shape)
+    sizes = [min(size, extent) for size in (n_slices, 6, 5)]
+    corners = itertools.product(
+        *(
+            denoising._starts(size, width, stride)
+            for size, width in zip((n_slices, 6, 5), sizes, strict=True)
+        )
+    )
+    for corner in corners:
+        z, y, x = (slice(start, start + size) for start, size in zip(corner, sizes, strict=True))
+        patch = (data / scale)[z, :, y, x].transpose(0, 2, 3, 1, 4)
+        denoised = denoising._denoise_patches(
+            patch.reshape(1, -1, 2, 16),
+            np.array([np.prod(sizes)]),
+        )[0]
+        sums[z, :, y, x] += denoised.reshape(patch.shape).transpose(0, 3, 1, 2, 4)
+        counts[z, :, y, x] += 1
+
+    expected = sums / counts * scale
+    denoising.denoise_tensor(data, extent=extent, stride=stride)
+    np.testing.assert_allclose(data, expected, atol=0.01)
+
+
 def test_rician_stabilizer():
     """The noise is stable, and the inverse unbiased, at every signal level."""
     stabilizer = denoising.rician_stabilizer()
@@ -254,6 +306,14 @@ def test_tensor_denoise_bad_inputs(tmp_path):
     short = _write(tmp_path / 'short.nii.gz', np.ones((*SHAPE, 11)))
     with pytest.raises(ValueError, match='has shape'):
         TensorDenoise(magnitude=[magnitude[0], short]).run(cwd=tmp_path)
+
+    moved = str(tmp_path / 'moved.nii.gz')
+    nb.Nifti1Image(np.ones((*SHAPE, 12), dtype='float32'), 2 * AFFINE).to_filename(moved)
+    with pytest.raises(ValueError, match='another affine'):
+        TensorDenoise(magnitude=magnitude[:1], phase=moved).run(cwd=tmp_path)
+
+    with pytest.raises(ValueError, match='another affine'):
+        PolarToCartesian(magnitude=magnitude[0], phase=moved).run(cwd=tmp_path)
 
     volume = _write(tmp_path / 'volume.nii.gz', np.ones(SHAPE))
     with pytest.raises(ValueError, match='not a series'):

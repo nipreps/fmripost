@@ -136,7 +136,7 @@ class TensorDenoise(SimpleInterface):
         import nibabel as nb
         import numpy as np
 
-        from fmripost.interfaces.complex import check_radians, float_image
+        from fmripost.interfaces.complex import check_grids, check_radians, float_image
         from fmripost.utils.denoising import denoise_tensor
 
         magnitude_files = list(self.inputs.magnitude)
@@ -151,10 +151,7 @@ class TensorDenoise(SimpleInterface):
         if len(shape) != 4:
             raise ValueError(f'{magnitude_files[0]} is not a series: its shape is {shape}.')
 
-        for in_file in (*magnitude_files, *phase_files):
-            if nb.load(in_file).shape != shape:
-                raise ValueError(f'{in_file} has shape {nb.load(in_file).shape}, not {shape}.')
-
+        check_grids([*magnitude_files, *phase_files])
         scratch = os.path.join(runtime.cwd, 'echoes.dat')
         n_x, n_y, n_slices, n_vols = shape
         data = np.memmap(
