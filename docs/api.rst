@@ -10,6 +10,8 @@ Collect and plan
 
 .. automodule:: fmripost.utils.planning
 
+.. automodule:: fmripost.utils.groups
+
 .. automodule:: fmripost.utils.fmriprep_records
 
 *********
