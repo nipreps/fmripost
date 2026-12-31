@@ -15,6 +15,14 @@ and echo first, and restored afterwards: it differs between voxels and echoes, s
 add components. Phase changes over time are kept. Magnitude data have Rician noise, so they
 are variance-stabilized first (Foi, 2011), and the inverse transform removes the noise floor.
 
+Two limits, seen on a five-echo run with noise-only scans to compare with:
+
+* Many signal components raise the median, so the noise level can be too high: by about 10 to
+  30% there, with complex data. Leaving out the components found, and estimating it again,
+  made it too low instead, as real noise is slightly correlated between voxels.
+* Without the phase, voxels whose signal is below the noise level can become 0 in all
+  volumes, mostly in late echoes. With the phase, they keep a low signal.
+
 References
 ----------
 * Foi A (2011). Noise estimation and removal in MR imaging: the variance-stabilization
