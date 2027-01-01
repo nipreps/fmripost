@@ -26,6 +26,7 @@ This is a library, not a BIDS App. It holds the code that is the same in every t
 | `fmripost.interfaces.nipost` | Resample a BOLD series in one step (head motion, susceptibility distortion, normalization) with nipost |
 | `fmripost.workflows.resampling` | Generate BOLD series that fMRIPrep did not write, from the raw data |
 | `fmripost.workflows.runs` | Find the runs to postprocess, and obtain their BOLD series in every planned space |
+| `fmripost.workflows.denoising` | Remove thermal noise from the raw magnitude, and phase, of a run: each echo with [svht_denoise](https://github.com/PennLINC/svht_denoise), or all echoes together (`fmripost.utils.denoising`) |
 | `fmripost.interfaces.confounds` | `FilterDropped`, for CompCor-style metadata; `AFNIMotionParams`, motion parameters from head-motion transforms; `FMRISummary`, the carpet plot |
 | `fmripost.utils.transforms` | Conversion between AFNI 3dvolreg motion parameters and RAS+ affines |
 | `fmripost.interfaces.afni` | `TShift`, for slice-timing correction |
