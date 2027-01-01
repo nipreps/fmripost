@@ -99,11 +99,8 @@ def _mp_median(beta: float) -> float:
 
     # With x = center + width * cos(angle), the density has no singular slope at its ends
     def _density(angle):
+        # Never 0 when beta is 1, as quad does not evaluate the ends of the interval
         x = center + width * np.cos(angle)
-        if x <= 0:
-            # The limit at the lower end, when beta is 1
-            return 2 / np.pi
-
         return (width * np.sin(angle)) ** 2 / (2 * np.pi * beta * x)
 
     angle = brentq(lambda angle: quad(_density, 0, angle)[0] - 0.5, 0, np.pi)

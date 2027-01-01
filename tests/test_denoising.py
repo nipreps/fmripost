@@ -180,6 +180,46 @@ def test_denoise_tensor_edge_cases():
         denoising.denoise_tensor(np.ones((3, 1, 8, 8, 12), dtype='float32'), stride=6)
 
 
+def test_denoise_tensor_without_noise():
+    """Where the data have no noise, there is no noise level, and they are kept."""
+    empty = np.zeros((3, 2, 6, 6, 12), dtype='complex64')
+    noise_map, factors = denoising.noise_levels(empty, np.ones((3, 6, 6), dtype=bool))
+    assert noise_map is None
+    assert (factors == 1).all()
+
+    # A matrix of one voxel has no median singular value
+    variance = denoising._noise_variance(np.ones((1, 3)), np.array([1]), 20)
+    assert variance.tolist() == [0]
+
+    # Half of the image has noise, and the other one has data in the first volume only
+    rng = np.random.default_rng(0)
+    data = np.zeros((5, 1, 6, 20, 12), dtype='complex64')
+    data[..., :10, :] = 100 + rng.normal(0, 5, (5, 1, 6, 10, 12))
+    data[..., 10:, 0] = 100
+    before = data.copy()
+    noise, rank = denoising.denoise_tensor(data)
+    np.testing.assert_array_equal(data[..., 15:, :], before[..., 15:, :])
+    assert not noise[..., 15:].any()
+    assert not rank[..., 15:].any()
+    assert (noise[..., :10] > 0).all()
+    assert data[..., :5, :].std() < 0.5 * before[..., :5, :].std()
+
+
+def test_denoise_patches_many_components():
+    """More components over the voxels and echoes than volumes are denoised too."""
+    rng = np.random.default_rng(0)
+    signal = np.einsum(
+        'bvk,bket->bvet',
+        rng.normal(0, 10, (2, 125, 8)),
+        rng.normal(0, 10, (2, 8, 2, 12)),
+    )
+    noisy = signal + rng.normal(0, 5, signal.shape)
+    denoised, variance, rank = denoising._denoise_patches(noisy, np.array([125, 125]))
+    assert _error(denoised, signal) < 0.8 * _error(noisy, signal)
+    np.testing.assert_allclose(np.sqrt(variance), 5, rtol=0.25)
+    assert (rank == 12).all()
+
+
 def test_denoise_tensor_phase_only():
     """Voxels whose phase alone changes over time are denoised too."""
     rng = np.random.default_rng(0)
@@ -347,7 +387,7 @@ def test_average_and_plot(tmp_path):
             assert '<svg' in svg.read()
 
 
-def _collect(**outputs):
+def _collect(**outputs):  # pragma: no cover (nipype runs a copy of it)
     return outputs
 
 
@@ -478,7 +518,11 @@ def test_svht_wf_order(tmp_path, monkeypatch, n_echoes, has_phase):
     np.testing.assert_allclose(denoised, expected, atol=0.01)
 
 
-@pytest.mark.skipif(shutil.which('svht_denoise') is None, reason='svht_denoise not found')
+# CI does not have svht_denoise
+@pytest.mark.skipif(  # pragma: no cover
+    shutil.which('svht_denoise') is None,
+    reason='svht_denoise not found',
+)
 @pytest.mark.parametrize('has_phase', [True, False])
 def test_svht_wf(tmp_path, has_phase):
     """svht_denoise itself removes noise from the magnitude and phase."""

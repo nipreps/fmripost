@@ -47,20 +47,6 @@ def init_thermal_denoise_wf(
     and the phase changes over time are kept. Magnitude data alone have Rician noise, so
     they are variance-stabilized while they are denoised, which also removes the noise floor.
 
-    Workflow Graph
-        .. workflow::
-            :graph2use: orig
-            :simple_form: yes
-
-            from fmripost.workflows.denoising import init_thermal_denoise_wf
-
-            wf = init_thermal_denoise_wf(
-                method='tensor',
-                shape=(64, 64, 36, 200),
-                n_echoes=3,
-                has_phase=True,
-            )
-
     Parameters
     ----------
     method
@@ -204,7 +190,16 @@ def _add_tensor(workflow, inputnode, outputnode, plot_noise, shape, n_echoes, om
 
 
 def _as_list(in_files):
-    """Return a list, also for one file (which nipype takes out of its list)."""
+    """Return a list, also for one file (which nipype takes out of its list).
+
+    Examples
+    --------
+    >>> _as_list('echo1.nii.gz')
+    ['echo1.nii.gz']
+    >>> _as_list(['echo1.nii.gz', 'echo2.nii.gz'])
+    ['echo1.nii.gz', 'echo2.nii.gz']
+
+    """
     return [in_files] if isinstance(in_files, str) else in_files
 
 
