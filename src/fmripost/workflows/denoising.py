@@ -38,6 +38,8 @@ def init_thermal_denoise_wf(
     shape: Sequence[int],
     n_echoes: int = 1,
     has_phase: bool = False,
+    has_noise_scans: bool = False,
+    separate_parts: bool | None = None,
     omp_nthreads: int = 1,
     name: str = 'thermal_denoise_wf',
 ):
@@ -61,7 +63,8 @@ def init_thermal_denoise_wf(
         ``'tensor'``
             All echoes together (:class:`~fmripost.interfaces.denoising.TensorDenoise`),
             as tensors of voxels, echoes and volumes. A single echo is denoised by
-            matrices of voxels and volumes.
+            matrices of voxels and volumes. With the phase, the real and imaginary parts
+            are denoised separately, unless ``separate_parts`` is ``False``.
         ``None``
             Not at all. The data pass through, and the other outputs are undefined.
     shape
@@ -70,6 +73,12 @@ def init_thermal_denoise_wf(
         How many echoes the run has.
     has_phase
         Whether ``phase`` will be connected.
+    has_noise_scans
+        Whether ``noise_scans`` will be connected. Only with ``'tensor'``, which then fails
+        without them.
+    separate_parts
+        Whether ``'tensor'`` denoises the real and imaginary parts separately, as ``'svht'``
+        always does. By default, it does with ``has_phase``, and cannot without.
     omp_nthreads
         How many threads each denoising program can use.
 
@@ -79,6 +88,9 @@ def init_thermal_denoise_wf(
         The raw magnitude series of each echo, in echo order.
     phase
         The raw phase series of each echo, in radians. Only with ``has_phase``.
+    noise_scans
+        The magnitudes of a scan without excitation (noRF) of each echo, to measure the noise
+        level instead of estimating it. Only with ``has_noise_scans``.
 
     Outputs
     -------
@@ -104,9 +116,20 @@ def init_thermal_denoise_wf(
             f'choose from {", ".join(THERMAL_DENOISE_METHODS)}.'
         )
 
+    if has_noise_scans and method == 'svht':
+        raise ValueError('Noise scans can only be used with the "tensor" method.')
+
+    if separate_parts is None:
+        separate_parts = has_phase
+    elif separate_parts and method == 'tensor' and not has_phase:
+        raise ValueError('Separate parts can only be denoised with the phase.')
+
     in_fields = ['magnitude', 'phase'] if has_phase else ['magnitude']
     workflow = Workflow(name=name)
-    inputnode = pe.Node(niu.IdentityInterface(fields=in_fields), name='inputnode')
+    inputnode = pe.Node(
+        niu.IdentityInterface(fields=[*in_fields, *(['noise_scans'] if has_noise_scans else [])]),
+        name='inputnode',
+    )
     outputnode = pe.Node(
         niu.IdentityInterface(fields=[*in_fields, 'noise', 'rank', 'report']),
         name='outputnode',
@@ -126,7 +149,17 @@ def init_thermal_denoise_wf(
     workflow.connect([(plot_noise, outputnode, [('out_file', 'report')])])
 
     if method == 'tensor':
-        _add_tensor(workflow, inputnode, outputnode, plot_noise, shape, n_echoes, omp_nthreads)
+        denoise = _add_tensor(
+            workflow,
+            inputnode,
+            outputnode,
+            plot_noise,
+            shape,
+            n_echoes,
+            omp_nthreads,
+        )
+        denoise.inputs.separate_parts = separate_parts
+        denoise.inputs.require_noise_scans = has_noise_scans
     else:
         _add_svht(workflow, inputnode, outputnode, plot_noise, shape, omp_nthreads)
 
@@ -141,9 +174,19 @@ def init_thermal_denoise_wf(
                 if n_echoes > 1
                 else 'by singular value decomposition'
             )
-            + '. The noise level was estimated from the median singular value [@gavish2014], '
-            'and the components were shrunk with the optimal rule of @gavish2017.'
+            + (
+                '. The noise level was measured in scans without excitation, '
+                if has_noise_scans
+                else '. The noise level was estimated from the median singular value '
+                '[@gavish2014], '
+            )
+            + 'and the components were shrunk with the optimal rule of @gavish2017.'
         )
+        if separate_parts:
+            text += (
+                ' The mean phase of each voxel was removed, the real and imaginary parts were '
+                'denoised separately, and the mean phase was restored.'
+            )
     else:
         each = ' of each echo separately' if n_echoes > 1 else ''
         text = (
@@ -163,7 +206,7 @@ def init_thermal_denoise_wf(
 
 
 def _add_tensor(workflow, inputnode, outputnode, plot_noise, shape, n_echoes, omp_nthreads):
-    """Denoise the echoes together."""
+    """Denoise the echoes together, and return the node that does."""
     from fmripost.interfaces.denoising import TensorDenoise
     from fmripost.utils.denoising import estimate_tensor_mem_gb
 
@@ -179,7 +222,7 @@ def _add_tensor(workflow, inputnode, outputnode, plot_noise, shape, n_echoes, om
     workflow.connect([
         (inputnode, denoise, [(field, field) for field in fields]),
         (denoise, outputnode, [
-            *[((f'out_{field}', _as_list), field) for field in fields],
+            *[((f'out_{field}', _as_list), field) for field in fields if field != 'noise_scans'],
             (('noise_images', _as_list), 'noise'),
         ]),
         (denoise, ranks, [('rank_image', f'in{i + 1}') for i in range(n_echoes)]),
@@ -187,6 +230,7 @@ def _add_tensor(workflow, inputnode, outputnode, plot_noise, shape, n_echoes, om
         (ranks, plot_noise, [('out', 'rank_file')]),
         (ranks, outputnode, [('out', 'rank')]),
     ])  # fmt:skip
+    return denoise
 
 
 def _as_list(in_files):

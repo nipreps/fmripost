@@ -27,6 +27,7 @@ from nipype.interfaces.base import (
     OutputMultiObject,
     SimpleInterface,
     TraitedSpec,
+    isdefined,
     traits,
 )
 
@@ -102,6 +103,24 @@ class _TensorDenoiseInputSpec(BaseInterfaceInputSpec):
         File(exists=True),
         desc='Phase series of each echo, in radians. Without it, the magnitude is denoised alone',
     )
+    noise_scans = InputMultiObject(
+        File(exists=True),
+        desc=(
+            'Magnitudes of a scan without excitation (noRF) of each echo, on the grid and in '
+            'the units of the series. Without them, the noise level is estimated from the series'
+        ),
+    )
+    require_noise_scans = traits.Bool(
+        False,
+        usedefault=True,
+        desc='Raise an error without ``noise_scans``, instead of estimating the noise level',
+    )
+    separate_parts = traits.Bool(
+        desc=(
+            'Denoise the real and imaginary parts separately. Only with the phase, '
+            'and then the default'
+        ),
+    )
     extent = traits.Range(low=2, value=5, usedefault=True, desc='Width of the patches, in voxels')
     stride = traits.Range(
         low=1,
@@ -122,6 +141,41 @@ class _TensorDenoiseOutputSpec(TraitedSpec):
     rank_image = File(exists=True, desc='Number of components over time retained in each voxel')
 
 
+def _measure_noise(scan_files, imgs, extent):
+    """Measure the noise level in the noise scan of each echo, with axes (z, echo, y, x).
+
+    They must be on the grid of the series (``imgs``), but can have any number of volumes.
+    One is loaded at a time, as the node's memory estimate does not count them.
+    """
+    import nibabel as nb
+    import numpy as np
+
+    from fmripost.utils.denoising import noise_from_scans
+
+    if len(scan_files) != len(imgs):
+        raise ValueError(f'{len(scan_files)} noise scans for {len(imgs)} magnitude series.')
+
+    levels = []
+    for scan_file, img in zip(scan_files, imgs, strict=True):
+        scan = nb.load(scan_file)
+        same_affine = np.allclose(scan.affine, img.affine, rtol=0, atol=0.01)
+        if scan.shape[:3] != img.shape[:3] or not same_affine:
+            raise ValueError(f'{scan_file} is not on the grid of the series.')
+
+        array = np.nan_to_num(np.asanyarray(scan.dataobj, dtype='float32'))
+        if array.min() < 0:
+            raise ValueError(f'{scan_file} has negative values, so is not a magnitude.')
+
+        if not array.any():
+            raise ValueError(f'{scan_file} has no data.')
+
+        array = array.reshape(*img.shape[:3], -1).transpose(2, 1, 0, 3)
+        levels.append(noise_from_scans(array[:, np.newaxis], extent=extent))
+        del array
+
+    return np.concatenate(levels, axis=1)
+
+
 class TensorDenoise(SimpleInterface):
     """Denoise all echoes of a run together (:func:`fmripost.utils.denoising.denoise_tensor`).
 
@@ -139,6 +193,10 @@ class TensorDenoise(SimpleInterface):
         from fmripost.interfaces.complex import check_grids, check_radians, float_image
         from fmripost.utils.denoising import denoise_tensor
 
+        separate_parts = self.inputs.separate_parts
+        if not isdefined(separate_parts):
+            separate_parts = None
+
         magnitude_files = list(self.inputs.magnitude)
         phase_files = list(self.inputs.phase) if self.inputs.phase else []
         if phase_files and len(phase_files) != len(magnitude_files):
@@ -152,6 +210,12 @@ class TensorDenoise(SimpleInterface):
             raise ValueError(f'{magnitude_files[0]} is not a series: its shape is {shape}.')
 
         check_grids([*magnitude_files, *phase_files])
+        noise = None
+        if self.inputs.noise_scans:
+            noise = _measure_noise(self.inputs.noise_scans, imgs, self.inputs.extent)
+        elif self.inputs.require_noise_scans:
+            raise ValueError('There are no noise scans to measure the noise level in.')
+
         scratch = os.path.join(runtime.cwd, 'echoes.dat')
         n_x, n_y, n_slices, n_vols = shape
         data = np.memmap(
@@ -180,6 +244,8 @@ class TensorDenoise(SimpleInterface):
                 extent=self.inputs.extent,
                 stride=self.inputs.stride,
                 num_threads=self.inputs.num_threads,
+                separate_parts=separate_parts,
+                noise=noise,
             )
 
             def _save(array, img, name):
