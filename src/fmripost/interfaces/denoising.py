@@ -27,6 +27,7 @@ from nipype.interfaces.base import (
     OutputMultiObject,
     SimpleInterface,
     TraitedSpec,
+    isdefined,
     traits,
 )
 
@@ -110,9 +111,10 @@ class _TensorDenoiseInputSpec(BaseInterfaceInputSpec):
         ),
     )
     separate_parts = traits.Bool(
-        False,
-        usedefault=True,
-        desc='Denoise the real and imaginary parts separately. Only with the phase',
+        desc=(
+            'Denoise the real and imaginary parts separately. Only with the phase, '
+            'and then the default'
+        ),
     )
     extent = traits.Range(low=2, value=5, usedefault=True, desc='Width of the patches, in voxels')
     stride = traits.Range(
@@ -181,6 +183,10 @@ class TensorDenoise(SimpleInterface):
         from fmripost.interfaces.complex import check_grids, check_radians, float_image
         from fmripost.utils.denoising import denoise_tensor, noise_from_scans
 
+        separate_parts = self.inputs.separate_parts
+        if not isdefined(separate_parts):
+            separate_parts = None
+
         magnitude_files = list(self.inputs.magnitude)
         phase_files = list(self.inputs.phase) if self.inputs.phase else []
         if phase_files and len(phase_files) != len(magnitude_files):
@@ -229,7 +235,7 @@ class TensorDenoise(SimpleInterface):
                 extent=self.inputs.extent,
                 stride=self.inputs.stride,
                 num_threads=self.inputs.num_threads,
-                separate_parts=self.inputs.separate_parts,
+                separate_parts=separate_parts,
                 noise=noise,
             )
 

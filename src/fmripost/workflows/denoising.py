@@ -39,7 +39,7 @@ def init_thermal_denoise_wf(
     n_echoes: int = 1,
     has_phase: bool = False,
     has_noise_scans: bool = False,
-    separate_parts: bool = False,
+    separate_parts: bool | None = None,
     omp_nthreads: int = 1,
     name: str = 'thermal_denoise_wf',
 ):
@@ -63,7 +63,8 @@ def init_thermal_denoise_wf(
         ``'tensor'``
             All echoes together (:class:`~fmripost.interfaces.denoising.TensorDenoise`),
             as tensors of voxels, echoes and volumes. A single echo is denoised by
-            matrices of voxels and volumes.
+            matrices of voxels and volumes. With the phase, the real and imaginary parts
+            are denoised separately, unless ``separate_parts`` is ``False``.
         ``None``
             Not at all. The data pass through, and the other outputs are undefined.
     shape
@@ -76,7 +77,7 @@ def init_thermal_denoise_wf(
         Whether ``noise_scans`` will be connected. Only with ``'tensor'``.
     separate_parts
         Whether ``'tensor'`` denoises the real and imaginary parts separately, as ``'svht'``
-        always does. Only with ``has_phase``.
+        always does. By default, it does with ``has_phase``, and cannot without.
     omp_nthreads
         How many threads each denoising program can use.
 
@@ -117,7 +118,9 @@ def init_thermal_denoise_wf(
     if has_noise_scans and method == 'svht':
         raise ValueError('Noise scans can only be used with the "tensor" method.')
 
-    if separate_parts and method == 'tensor' and not has_phase:
+    if separate_parts is None:
+        separate_parts = has_phase
+    elif separate_parts and method == 'tensor' and not has_phase:
         raise ValueError('Separate parts can only be denoised with the phase.')
 
     in_fields = ['magnitude', 'phase'] if has_phase else ['magnitude']

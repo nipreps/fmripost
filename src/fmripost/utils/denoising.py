@@ -15,18 +15,21 @@ and echo first, and restored afterwards: it differs between voxels and echoes, s
 add components. Phase changes over time are kept. Magnitude data have Rician noise, so they
 are variance-stabilized first (Foi, 2011), and the inverse transform removes the noise floor.
 
-The real and imaginary parts of complex data can also be denoised separately. Once the mean
-phase is removed, small changes of the magnitude are in the real part, and small changes of the
-phase in the imaginary part, so each of them only has to exceed the noise of one part.
+The real and imaginary parts of complex data are denoised separately, unless it is turned off.
+Once the mean phase is removed, small changes of the magnitude are in the real part, and small
+changes of the phase in the imaginary part, so each of them only has to exceed the noise of one
+part. On a five-echo run, more of small phase changes was kept than by decomposing complex
+values, and the temporal signal-to-noise ratio was slightly higher.
 
 The noise level can be measured in scans without excitation (noRF) instead of estimated
 (:func:`noise_from_scans`).
 
 Two limits, seen on a five-echo run with noise-only scans to compare with:
 
-* Many signal components raise the median, so the noise level can be too high: by about 10 to
-  30% there, with complex data. Leaving out the components found, and estimating it again,
-  made it too low instead, as real noise is slightly correlated between voxels.
+* Many signal components raise the median, so the noise level can be too high: by about 30%
+  in the first echo there, and up to 5% in the others. Leaving out the components found, and
+  estimating it again, made it too low instead, as real noise is slightly correlated between
+  voxels. Measuring it in noise scans avoids this.
 * Without the phase, voxels whose signal is below the noise level can become 0 in all
   volumes, mostly in late echoes. With the phase, they keep a low signal.
 
@@ -240,17 +243,21 @@ def _denoise_parts(data, n_voxels, variance=None):
     """Denoise the real and imaginary parts of patches separately.
 
     Takes and returns the same as :func:`_denoise_patches`. The variance is that of complex
-    values, so the sum of both parts, and the number of components is their mean.
+    values, so the sum of both parts, and the number of components is their mean. A part
+    without a noise level is kept as it is.
     """
     if variance is not None:
         variance = variance / 2
 
-    real, real_variance, real_rank = _denoise_patches(data.real, n_voxels, variance)
-    imag, imag_variance, imag_rank = _denoise_patches(data.imag, n_voxels, variance)
-    # Without a noise level for both parts, the patch is not used
-    has_noise = (real_variance > 0) & (imag_variance > 0)
-    total = np.where(has_noise, real_variance + imag_variance, 0)
-    return real + 1j * imag, total, (real_rank + imag_rank) / 2
+    parts, variances, ranks = [], [], []
+    for part in (data.real, data.imag):
+        denoised, part_variance, rank = _denoise_patches(part, n_voxels, variance)
+        has_noise = (part_variance > 0)[:, np.newaxis, np.newaxis, np.newaxis]
+        parts.append(np.where(has_noise, denoised, part))
+        variances.append(part_variance)
+        ranks.append(rank)
+
+    return parts[0] + 1j * parts[1], sum(variances), np.mean(ranks, axis=0)
 
 
 def _starts(size: int, extent: int, stride: int) -> list[int]:
@@ -524,7 +531,7 @@ def denoise_tensor(
     extent: int = 5,
     stride: int = 2,
     num_threads: int = 1,
-    separate_parts: bool = False,
+    separate_parts: bool | None = None,
     noise=None,
 ):
     """Denoise the echoes of a series together, in place.
@@ -546,7 +553,7 @@ def denoise_tensor(
         How many threads decompose patches.
     separate_parts
         Whether to denoise the real and imaginary parts of complex data separately, after
-        the mean phase is removed.
+        the mean phase is removed. By default, they are, if the data are complex.
     noise
         Standard deviation of the noise (of the real part, for complex data), if it is known,
         e.g., from :func:`noise_from_scans`, with axes (z, echo, y, x). Otherwise, it is
@@ -572,7 +579,9 @@ def denoise_tensor(
     if not 1 <= stride <= extent:
         raise ValueError(f'The stride ({stride}) must be between 1 and the extent ({extent}).')
 
-    if separate_parts and not np.iscomplexobj(data):
+    if separate_parts is None:
+        separate_parts = np.iscomplexobj(data)
+    elif separate_parts and not np.iscomplexobj(data):
         raise ValueError('Only complex data have parts to denoise separately.')
 
     if noise is not None:
@@ -588,7 +597,7 @@ def denoise_tensor(
         return _denoise_slabs(data, extent, stride, pool, separate_parts, noise)
 
 
-def _denoise_slabs(data, extent: int, stride: int, pool, separate_parts=False, known=None):
+def _denoise_slabs(data, extent: int, stride: int, pool, separate_parts: bool, known=None):
     """Denoise ``data`` slab by slab (see :func:`denoise_tensor`)."""
     n_slices, n_echoes, n_y, n_x, n_vols = data.shape
     is_complex = np.iscomplexobj(data)

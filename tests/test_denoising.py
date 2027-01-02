@@ -156,11 +156,50 @@ def test_denoise_tensor_parts_rotation():
     data = _to_data(noisy, 'complex64')
     rotation = np.exp(1j * np.linspace(0, 9, data[..., 0].size)).reshape(data[..., :1].shape)
     rotated = (data * rotation).astype('complex64')
-    noise, rank = denoising.denoise_tensor(data, separate_parts=True)
-    denoising.denoise_tensor(rotated, separate_parts=True)
+    noise, rank = denoising.denoise_tensor(data)
+    denoising.denoise_tensor(rotated)
     np.testing.assert_allclose(rotated * rotation.conj(), data, atol=0.01)
     np.testing.assert_allclose(np.median(noise, axis=(0, 2, 3)), 40, rtol=0.05)
     assert rank.min() >= 1
+
+
+def test_denoise_tensor_default_parts(tmp_path):
+    """The parts are denoised separately by default, but only if there is a phase."""
+    _, noisy = _simulate()
+    results = {}
+    for separate_parts in (None, True, False):
+        results[separate_parts] = _to_data(noisy, 'complex64')
+        denoising.denoise_tensor(results[separate_parts], separate_parts=separate_parts)
+
+    np.testing.assert_array_equal(results[None], results[True])
+    assert _error(results[None], results[False]) > 1
+
+    magnitudes = [_to_data(np.abs(noisy), 'float32') for _ in range(2)]
+    denoising.denoise_tensor(magnitudes[0])
+    denoising.denoise_tensor(magnitudes[1], separate_parts=False)
+    np.testing.assert_array_equal(*magnitudes)
+
+    # The interface has the same default, and passes on False
+    magnitude, phase = _write_echoes(tmp_path, noisy)
+    for settings, expected in (({}, None), ({'separate_parts': False}, False)):
+        interface = TensorDenoise(magnitude=magnitude, phase=phase, **settings)
+        denoised = _load(interface.run(cwd=tmp_path).outputs.out_magnitude)
+        np.testing.assert_allclose(
+            _to_data(denoised, 'float32'),
+            np.abs(results[expected]),
+            atol=0.1,
+        )
+
+
+def test_denoise_tensor_noiseless_part():
+    """A part without noise is kept, and the other one is still denoised."""
+    clean, _ = _simulate()
+    clean = _to_data(np.abs(clean), 'complex64')
+    noise = np.random.default_rng(0).normal(0, 40, clean.shape).astype('float32')
+    data = clean + noise
+    denoising.denoise_tensor(data)
+    assert not data.imag.any()
+    assert _error(data, clean) < 0.3 * _error(clean + noise, clean)
 
 
 @pytest.mark.parametrize('kind', ['joint', 'parts', 'magnitude'])
@@ -222,7 +261,7 @@ def test_tensor_interface_noise_scans(tmp_path):
         _write(tmp_path / f'norf{echo}.nii.gz', _noise_scans()[..., echo, :])
         for echo in range(len(ECHO_TIMES))
     ]
-    settings = {'magnitude': magnitude, 'phase': phase, 'separate_parts': True}
+    settings = {'magnitude': magnitude, 'phase': phase}
     result = TensorDenoise(noise_scans=scans, **settings).run(cwd=tmp_path).outputs
     np.testing.assert_allclose(_load(result.noise_images), 40, rtol=0.25)
     denoised = _load(result.out_magnitude) * np.exp(1j * _load(result.out_phase))
@@ -371,7 +410,8 @@ def test_denoise_tensor_phase_only():
     ('n_slices', 'extent', 'stride'),
     [(1, 3, 2), (4, 5, 2), (7, 3, 1), (9, 3, 3), (8, 5, 3)],
 )
-def test_denoise_tensor_slabs(n_slices, extent, stride):
+@pytest.mark.parametrize('separate_parts', [True, False])
+def test_denoise_tensor_slabs(n_slices, extent, stride, separate_parts):
     """Working slab by slab, in place, gives the mean of all patches of the input."""
     rng = np.random.default_rng(0)
     shape = (n_slices, 2, 6, 5, 16)
@@ -393,15 +433,16 @@ def test_denoise_tensor_slabs(n_slices, extent, stride):
     for corner in corners:
         z, y, x = (slice(start, start + size) for start, size in zip(corner, sizes, strict=True))
         patch = (data / scale)[z, :, y, x].transpose(0, 2, 3, 1, 4)
-        denoised = denoising._denoise_patches(
-            patch.reshape(1, -1, 2, 16),
-            np.array([np.prod(sizes)]),
-        )[0]
+        denoised = [
+            denoising._denoise_patches(part.reshape(1, -1, 2, 16), np.array([np.prod(sizes)]))[0]
+            for part in ((patch.real, patch.imag) if separate_parts else (patch,))
+        ]
+        denoised = denoised[0] + 1j * denoised[1] if separate_parts else denoised[0]
         sums[z, :, y, x] += denoised.reshape(patch.shape).transpose(0, 3, 1, 2, 4)
         counts[z, :, y, x] += 1
 
     expected = sums / counts * scale
-    denoising.denoise_tensor(data, extent=extent, stride=stride)
+    denoising.denoise_tensor(data, extent=extent, stride=stride, separate_parts=separate_parts)
     np.testing.assert_allclose(data, expected, atol=0.01)
 
 
@@ -581,7 +622,6 @@ def test_tensor_wf_noise_scans(tmp_path):
     wf = init_thermal_denoise_wf(
         method='tensor',
         has_phase=True,
-        separate_parts=True,
         **settings,
     )
     wf.inputs.inputnode.magnitude = magnitude
@@ -594,6 +634,16 @@ def test_tensor_wf_noise_scans(tmp_path):
     assert _error(_load(outputs['magnitude']), np.abs(clean)) < 0.5 * _error(noisy, clean)
     assert 'scans without excitation' in wf.__desc__
     assert 'parts were denoised separately' in wf.__desc__
+
+    joint = init_thermal_denoise_wf(
+        method='tensor',
+        has_phase=True,
+        separate_parts=False,
+        **settings,
+    )
+    assert 'parts were denoised separately' not in joint.__desc__
+    magnitude_only = init_thermal_denoise_wf(method='tensor', **settings)
+    assert 'parts were denoised separately' not in magnitude_only.__desc__
 
     with pytest.raises(ValueError, match='only be used with the "tensor"'):
         init_thermal_denoise_wf(method='svht', has_phase=True, **settings)
