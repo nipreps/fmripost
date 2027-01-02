@@ -197,9 +197,39 @@ def test_denoise_tensor_noiseless_part():
     clean = _to_data(np.abs(clean), 'complex64')
     noise = np.random.default_rng(0).normal(0, 40, clean.shape).astype('float32')
     data = clean + noise
-    denoising.denoise_tensor(data)
+    level, rank = denoising.denoise_tensor(data)
     assert not data.imag.any()
     assert _error(data, clean) < 0.3 * _error(clean + noise, clean)
+
+    # The maps are those of the part with noise, as if there were no other one
+    np.testing.assert_allclose(np.median(level, axis=(0, 2, 3)), 40, rtol=0.05)
+    assert rank.min() >= 1
+
+
+def test_denoise_tensor_few_voxels():
+    """A measured noise level is used where there are too few voxels to estimate one."""
+    rng = np.random.default_rng(0)
+    data = np.zeros((20, 2, 20, 20, 60), dtype='complex64')
+    column = (slice(None), slice(None), slice(4, 6), slice(4, 6))
+    noise = rng.normal(0, 10, (2, *data[column].shape))
+    data[column] = 500 + noise[0] + 1j * noise[1]
+    before = data.copy()
+    estimated = data.copy()
+    noise, _ = denoising.denoise_tensor(estimated)
+    np.testing.assert_array_equal(estimated, before)
+    assert not noise.any()
+
+    noise, rank = denoising.denoise_tensor(data, noise=np.full(data.shape[:-1], 10.0))
+    assert _error(data[column], 500) < 0.5 * _error(before[column], 500)
+    np.testing.assert_allclose(noise[column], 10)
+    assert rank[:, 4:6, 4:6].min() > 0
+    assert not rank[:, 10:].any()
+
+    # Nothing to denoise
+    empty = np.zeros_like(data)
+    noise, _ = denoising.denoise_tensor(empty, noise=np.ones(data.shape[:-1]))
+    assert not noise.any()
+    assert not empty.any()
 
 
 @pytest.mark.parametrize('kind', ['joint', 'parts', 'magnitude'])
@@ -221,6 +251,18 @@ def test_denoise_tensor_noise_scans(kind):
     noise, _ = denoising.denoise_tensor(data, separate_parts=kind == 'parts', noise=measured)
     np.testing.assert_allclose(noise, measured, rtol=1e-5)
     assert _error(data, _to_data(clean, dtype)) < 0.3 * _error(series, clean)
+
+
+@pytest.mark.parametrize('sigma', [1, 2, 20])
+def test_noise_scans_rounded(sigma):
+    """Magnitudes that were rounded to 0 count, but not voxels that are always 0."""
+    rng = np.random.default_rng(0)
+    scans = np.round(np.hypot(*rng.normal(0, sigma, (2, 16, 1, 16, 16, 10))))
+    scans[..., 10:, :] = 0
+    noise = denoising.noise_from_scans(scans)
+    # Rounding itself adds a variance of 1/12
+    expected = np.sqrt(sigma**2 + 1 / 24)
+    assert np.median(noise[..., :10]) == pytest.approx(expected, rel=0.02)
 
 
 def test_noise_scan_units():
@@ -246,8 +288,11 @@ def test_noise_scan_units():
     with pytest.raises(ValueError, match='The noise has shape'):
         denoising.denoise_tensor(data, noise=noise[:2])
 
-    with pytest.raises(ValueError, match='must be positive'):
-        denoising.denoise_tensor(data, noise=np.zeros_like(noise))
+    for value in (0, np.inf, np.nan):
+        wrong = noise.copy()
+        wrong[2, 0, 3, 3] = value
+        with pytest.raises(ValueError, match='must be positive and finite'):
+            denoising.denoise_tensor(data, noise=wrong)
 
     with pytest.raises(ValueError, match='Only complex data'):
         denoising.denoise_tensor(np.abs(data), separate_parts=True)
@@ -271,8 +316,15 @@ def test_tensor_interface_noise_scans(tmp_path):
         TensorDenoise(noise_scans=scans[:2], **settings).run(cwd=tmp_path)
 
     volume = _write(tmp_path / 'volume.nii.gz', _noise_scans()[..., 0, 0])
-    with pytest.raises(ValueError, match='same number of volumes'):
-        TensorDenoise(noise_scans=[*scans[:2], volume], **settings).run(cwd=tmp_path)
+    result = TensorDenoise(noise_scans=[*scans[:2], volume], **settings).run(cwd=tmp_path).outputs
+    np.testing.assert_allclose(np.median(_load(result.noise_images), (0, 1, 2)), 40, rtol=0.1)
+
+    with pytest.raises(ValueError, match='no noise scans'):
+        TensorDenoise(require_noise_scans=True, **settings).run(cwd=tmp_path)
+
+    masked = _write(tmp_path / 'masked.nii.gz', np.zeros((*SHAPE, 3)))
+    with pytest.raises(ValueError, match='masked.nii.gz has no data'):
+        TensorDenoise(noise_scans=[*scans[:2], masked], **settings).run(cwd=tmp_path)
 
     signed = _write(tmp_path / 'signed.nii.gz', -_noise_scans()[..., 0, :])
     with pytest.raises(ValueError, match='negative values'):
@@ -281,6 +333,26 @@ def test_tensor_interface_noise_scans(tmp_path):
     small = _write(tmp_path / 'small.nii.gz', np.ones((4, 4, 4, 3)))
     with pytest.raises(ValueError, match='not on the grid'):
         TensorDenoise(noise_scans=[*scans[:2], small], **settings).run(cwd=tmp_path)
+
+
+def test_tensor_interface_noise_scan_memory(tmp_path):
+    """Long noise scans are not all in memory, as the memory estimate leaves them out."""
+    import tracemalloc
+
+    magnitude, phase = _write_echoes(tmp_path, _simulate()[1])
+    scans = _noise_scans(nvols=2000).astype('float32')
+    files = [
+        _write(tmp_path / f'norf{echo}.nii', scans[..., echo, :])
+        for echo in range(len(ECHO_TIMES))
+    ]
+    size = scans.nbytes
+    del scans
+    interface = TensorDenoise(magnitude=magnitude, phase=phase, noise_scans=files)
+    tracemalloc.start()
+    interface.run(cwd=tmp_path)
+    peak = tracemalloc.get_traced_memory()[1]
+    tracemalloc.stop()
+    assert peak < 2 * size
 
 
 def test_denoise_tensor_magnitude():
@@ -644,6 +716,12 @@ def test_tensor_wf_noise_scans(tmp_path):
     assert 'parts were denoised separately' not in joint.__desc__
     magnitude_only = init_thermal_denoise_wf(method='tensor', **settings)
     assert 'parts were denoised separately' not in magnitude_only.__desc__
+
+    # The description is wrong without them, so the node fails
+    assert wf.get_node('denoise').inputs.require_noise_scans
+    wf.inputs.inputnode.noise_scans = []
+    with pytest.raises(Exception, match='no noise scans'):
+        _run(wf, tmp_path / 'without')
 
     with pytest.raises(ValueError, match='only be used with the "tensor"'):
         init_thermal_denoise_wf(method='svht', has_phase=True, **settings)

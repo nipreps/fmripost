@@ -243,8 +243,8 @@ def _denoise_parts(data, n_voxels, variance=None):
     """Denoise the real and imaginary parts of patches separately.
 
     Takes and returns the same as :func:`_denoise_patches`. The variance is that of complex
-    values, so the sum of both parts, and the number of components is their mean. A part
-    without a noise level is kept as it is.
+    values, so twice that of a part, and the number of components is that of a part. Both are
+    means of the two parts. A part without a noise level is kept as it is, and left out.
     """
     if variance is not None:
         variance = variance / 2
@@ -257,7 +257,13 @@ def _denoise_parts(data, n_voxels, variance=None):
         variances.append(part_variance)
         ranks.append(rank)
 
-    return parts[0] + 1j * parts[1], sum(variances), np.mean(ranks, axis=0)
+    variances, ranks = np.array(variances), np.array(ranks)
+    n_denoised = np.maximum((variances > 0).sum(axis=0), 1)
+    return (
+        parts[0] + 1j * parts[1],
+        2 * variances.sum(axis=0) / n_denoised,
+        np.where(variances > 0, ranks, 0).sum(axis=0) / n_denoised,
+    )
 
 
 def _starts(size: int, extent: int, stride: int) -> list[int]:
@@ -406,7 +412,10 @@ def noise_from_scans(scans, *, extent: int = 5):
     scans
         Magnitudes of the noise-only scans, with axes (z, echo, y, x, volume), in the units of
         the data to denoise. Without signal, they follow a Rayleigh distribution, whose mean
-        square is twice the variance of the real and imaginary parts.
+        square is twice the variance of the real and imaginary parts. This does not hold if
+        signal is left in them, or if coils were combined in a way that changes the
+        distribution (e.g., the root of their sum of squares).
+        Voxels that are 0 in all volumes are taken as masked.
     extent
         Width of the cubes of voxels whose mean square is taken, in voxels.
 
@@ -426,13 +435,16 @@ def noise_from_scans(scans, *, extent: int = 5):
     """
     from scipy.ndimage import uniform_filter
 
-    scans = np.asarray(scans, dtype='float64')
+    scans = np.asarray(scans)
     noise = np.zeros(scans.shape[:-1], dtype='float64')
     for echo in range(scans.shape[1]):
-        # Values of 0 are masked voxels
-        used = scans[:, echo] > 0
-        power = uniform_filter((scans[:, echo] ** 2).sum(axis=-1), extent)
-        count = uniform_filter(used.sum(axis=-1).astype('float64'), extent)
+        scan = scans[:, echo]
+        # In the other voxels, 0 is a magnitude like any other, e.g., a rounded one
+        used = scan.any(axis=-1)
+        # The mean square of each voxel, without a copy of the scan in double precision
+        power = np.einsum('...v,...v->...', scan, scan, dtype='float64') / scan.shape[-1]
+        power = uniform_filter(power, extent)
+        count = uniform_filter(used.astype('float64'), extent)
         measured = count > 1e-6
         if not measured.any():
             raise ValueError(f'The noise scan of echo {echo + 1} has no data.')
@@ -566,7 +578,7 @@ def denoise_tensor(
         with axes (z, echo, y, x).
     rank
         Number of components over time retained in each voxel, with axes (z, y, x). With
-        ``separate_parts``, the mean of both parts.
+        ``separate_parts``, the mean of the parts that were denoised.
 
     """
     from threadpoolctl import threadpool_limits
@@ -589,8 +601,8 @@ def denoise_tensor(
         if noise.shape != data.shape[:-1]:
             raise ValueError(f'The noise has shape {noise.shape}, not {data.shape[:-1]}.')
 
-        if not (noise > 0).all():
-            raise ValueError('The noise level must be positive in all voxels.')
+        if not (np.isfinite(noise) & (noise > 0)).all():
+            raise ValueError('The noise level must be positive and finite in all voxels.')
 
     # The patches are decomposed in parallel, so each decomposition runs in one thread
     with threadpool_limits(1), ThreadPoolExecutor(max(num_threads, 1)) as pool:
@@ -615,7 +627,7 @@ def _denoise_slabs(data, extent: int, stride: int, pool, separate_parts: bool, k
         rician=not is_complex,
         pool=pool,
     )
-    if noise_map is None:
+    if known is None and noise_map is None:
         return noise, rank
 
     # What the noise of each echo is divided by, to be equal in all of them
@@ -623,7 +635,10 @@ def _denoise_slabs(data, extent: int, stride: int, pool, separate_parts: bool, k
     if known is None:
         scales = np.broadcast_to(factors[:, np.newaxis, np.newaxis], noise.shape)
     else:
-        _check_noise(known, noise_map, factors, valid)
+        # A measured level can be used where there is too little data to estimate one
+        if noise_map is not None:
+            _check_noise(known, noise_map, factors, valid)
+
         scales, noise_map = known, np.ones(valid.shape)
         # A complex value has the variance of two parts
         variance = 2.0 if is_complex else 1.0

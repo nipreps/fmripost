@@ -74,7 +74,8 @@ def init_thermal_denoise_wf(
     has_phase
         Whether ``phase`` will be connected.
     has_noise_scans
-        Whether ``noise_scans`` will be connected. Only with ``'tensor'``.
+        Whether ``noise_scans`` will be connected. Only with ``'tensor'``, which then fails
+        without them.
     separate_parts
         Whether ``'tensor'`` denoises the real and imaginary parts separately, as ``'svht'``
         always does. By default, it does with ``has_phase``, and cannot without.
@@ -158,6 +159,7 @@ def init_thermal_denoise_wf(
             omp_nthreads,
         )
         denoise.inputs.separate_parts = separate_parts
+        denoise.inputs.require_noise_scans = has_noise_scans
     else:
         _add_svht(workflow, inputnode, outputnode, plot_noise, shape, omp_nthreads)
 

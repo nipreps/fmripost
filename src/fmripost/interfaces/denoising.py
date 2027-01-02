@@ -110,6 +110,11 @@ class _TensorDenoiseInputSpec(BaseInterfaceInputSpec):
             'the units of the series. Without them, the noise level is estimated from the series'
         ),
     )
+    require_noise_scans = traits.Bool(
+        False,
+        usedefault=True,
+        desc='Raise an error without ``noise_scans``, instead of estimating the noise level',
+    )
     separate_parts = traits.Bool(
         desc=(
             'Denoise the real and imaginary parts separately. Only with the phase, '
@@ -136,18 +141,21 @@ class _TensorDenoiseOutputSpec(TraitedSpec):
     rank_image = File(exists=True, desc='Number of components over time retained in each voxel')
 
 
-def _load_noise_scans(scan_files, imgs):
-    """Load the noise scans of each echo, with axes (z, echo, y, x, volume).
+def _measure_noise(scan_files, imgs, extent):
+    """Measure the noise level in the noise scan of each echo, with axes (z, echo, y, x).
 
     They must be on the grid of the series (``imgs``), but can have any number of volumes.
+    One is loaded at a time, as the node's memory estimate does not count them.
     """
     import nibabel as nb
     import numpy as np
 
+    from fmripost.utils.denoising import noise_from_scans
+
     if len(scan_files) != len(imgs):
         raise ValueError(f'{len(scan_files)} noise scans for {len(imgs)} magnitude series.')
 
-    scans = []
+    levels = []
     for scan_file, img in zip(scan_files, imgs, strict=True):
         scan = nb.load(scan_file)
         same_affine = np.allclose(scan.affine, img.affine, rtol=0, atol=0.01)
@@ -158,12 +166,14 @@ def _load_noise_scans(scan_files, imgs):
         if array.min() < 0:
             raise ValueError(f'{scan_file} has negative values, so is not a magnitude.')
 
-        scans.append(np.atleast_3d(array).reshape(*img.shape[:3], -1).transpose(2, 1, 0, 3))
+        if not array.any():
+            raise ValueError(f'{scan_file} has no data.')
 
-    if len({scan.shape[-1] for scan in scans}) > 1:
-        raise ValueError('The noise scans do not have the same number of volumes.')
+        array = array.reshape(*img.shape[:3], -1).transpose(2, 1, 0, 3)
+        levels.append(noise_from_scans(array[:, np.newaxis], extent=extent))
+        del array
 
-    return np.stack(scans, axis=1)
+    return np.concatenate(levels, axis=1)
 
 
 class TensorDenoise(SimpleInterface):
@@ -181,7 +191,7 @@ class TensorDenoise(SimpleInterface):
         import numpy as np
 
         from fmripost.interfaces.complex import check_grids, check_radians, float_image
-        from fmripost.utils.denoising import denoise_tensor, noise_from_scans
+        from fmripost.utils.denoising import denoise_tensor
 
         separate_parts = self.inputs.separate_parts
         if not isdefined(separate_parts):
@@ -202,10 +212,9 @@ class TensorDenoise(SimpleInterface):
         check_grids([*magnitude_files, *phase_files])
         noise = None
         if self.inputs.noise_scans:
-            noise = noise_from_scans(
-                _load_noise_scans(self.inputs.noise_scans, imgs),
-                extent=self.inputs.extent,
-            )
+            noise = _measure_noise(self.inputs.noise_scans, imgs, self.inputs.extent)
+        elif self.inputs.require_noise_scans:
+            raise ValueError('There are no noise scans to measure the noise level in.')
 
         scratch = os.path.join(runtime.cwd, 'echoes.dat')
         n_x, n_y, n_slices, n_vols = shape
